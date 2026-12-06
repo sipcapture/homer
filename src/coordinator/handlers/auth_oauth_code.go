@@ -233,77 +233,82 @@ func oauthErrorClientRedirect(provider *OAuthProvider) (*url.URL, error) {
 	if configured == "" {
 		return &url.URL{Path: "/"}, nil
 	}
-	if strings.HasPrefix(configured, "//") {
+	configured = strings.ReplaceAll(configured, "\\", "/")
+	if strings.HasPrefix(configured, "//") || strings.ContainsAny(configured, "\r\n\t") {
 		return nil, fmt.Errorf("invalid provider callback_url")
 	}
 	u, err := url.Parse(configured)
 	if err != nil {
 		return nil, fmt.Errorf("invalid provider callback_url")
 	}
-	if u.Scheme != "" && u.Host != "" {
-		return u, nil
+	if u.Hostname() != "" {
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return nil, fmt.Errorf("invalid provider callback_url")
+		}
+		return &url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path, RawQuery: u.RawQuery}, nil
 	}
-	if strings.HasPrefix(u.Path, "/") {
-		return u, nil
+	if u.Scheme != "" || u.User != nil || !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") {
+		return nil, fmt.Errorf("invalid provider callback_url")
 	}
-	return nil, fmt.Errorf("invalid provider callback_url")
+	return &url.URL{Path: u.Path, RawQuery: u.RawQuery}, nil
 }
 
 // resolveOAuthClientRedirect picks a safe post-login redirect URL.
-// Configured provider.CallbackURL wins; otherwise only same-site relative paths are allowed.
+// A configured callback_url is used as-is. Otherwise redirect_uri may only be a local path.
 func resolveOAuthClientRedirect(c echo.Context, provider *OAuthProvider) (*url.URL, error) {
-	configured := strings.TrimSpace(provider.CallbackURL)
-	requested := strings.TrimSpace(c.QueryParam("redirect_uri"))
-
-	raw := configured
-	if raw == "" {
-		raw = requested
+	if provider != nil && strings.TrimSpace(provider.CallbackURL) != "" {
+		return oauthErrorClientRedirect(provider)
 	}
-	if raw == "" {
+	requested := ""
+	if c != nil {
+		requested = strings.TrimSpace(c.QueryParam("redirect_uri"))
+	}
+	// Browsers treat backslash as a slash, so /\evil.com is a protocol-relative URL.
+	requested = strings.ReplaceAll(requested, "\\", "/")
+	if requested == "" {
 		return &url.URL{Path: "/"}, nil
 	}
-	if strings.HasPrefix(raw, "//") {
+	if !isLocalURL(requested) {
 		return nil, fmt.Errorf("invalid redirect URL")
 	}
-
-	u, err := url.Parse(raw)
+	u, err := url.Parse(requested)
 	if err != nil {
 		return nil, fmt.Errorf("invalid redirect URL")
 	}
-
-	if u.Scheme != "" && u.Host != "" {
-		if configured == "" {
-			return nil, fmt.Errorf("absolute redirect URL requires provider callback_url")
-		}
-		allowed, err := url.Parse(configured)
-		if err != nil {
-			return nil, fmt.Errorf("invalid provider callback_url")
-		}
-		if !oauthRedirectOriginsMatch(allowed, u) {
-			return nil, fmt.Errorf("redirect URL origin not allowed")
-		}
-		return u, nil
+	if u.Hostname() != "" {
+		return nil, fmt.Errorf("invalid redirect URL")
 	}
-
-	// Path-only redirect (e.g. / or /login). Reject user override when callback_url is set.
-	if configured != "" && requested != "" && requested != configured {
-		req, err := url.Parse(requested)
-		if err != nil || req.Scheme != "" || req.Host != "" {
-			return nil, fmt.Errorf("redirect_uri not allowed")
-		}
+	if u.Scheme != "" || u.User != nil || u.Opaque != "" {
+		return nil, fmt.Errorf("invalid redirect URL")
 	}
-	if !strings.HasPrefix(u.Path, "/") {
-		return nil, fmt.Errorf("redirect path must start with /")
+	if u.Path == "" || !strings.HasPrefix(u.Path, "/") || strings.HasPrefix(u.Path, "//") {
+		return nil, fmt.Errorf("invalid redirect URL")
 	}
-	return u, nil
+	return &url.URL{Path: u.Path, RawQuery: u.RawQuery}, nil
 }
 
-func oauthRedirectOriginsMatch(allowed, target *url.URL) bool {
-	if allowed == nil || target == nil {
+// isLocalURL reports whether raw is a same-origin path.
+// A scheme, a host, userinfo, or a protocol-relative form is rejected.
+func isLocalURL(raw string) bool {
+	if raw == "" || strings.ContainsAny(raw, "\\\t\r\n ") {
 		return false
 	}
-	return strings.EqualFold(allowed.Scheme, target.Scheme) &&
-		strings.EqualFold(allowed.Host, target.Host)
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	if strings.HasPrefix(raw, "//") {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u == nil {
+		return false
+	}
+	if u.Hostname() != "" || u.Scheme != "" || u.User != nil || u.Opaque != "" {
+		return false
+	}
+	return u.Path == "/" || (strings.HasPrefix(u.Path, "/") && !strings.HasPrefix(u.Path, "//"))
 }
 
 // oauthLoginIdentity is the OIDC identity taken from userinfo and the ID token.

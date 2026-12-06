@@ -321,10 +321,10 @@ After OAuth callback, the coordinator redirects the browser to **`callback_url`*
 
 | Rule | Behaviour |
 |------|-----------|
-| **`callback_url` set** | That URL is used. Optional `redirect_uri` must be a **relative path** on the same site (e.g. `/login`), not an external absolute URL. |
-| **`callback_url` empty** | Only **relative** `redirect_uri` values are allowed (must start with `/`, not `//`). |
+| **`callback_url` set** | That URL is used. A query `redirect_uri` is ignored. |
+| **`callback_url` empty** | `redirect_uri` is accepted only as a local path (`/login`). Scheme, host, userinfo, `//`, and backslash forms are rejected. |
 | **Absolute URL without `callback_url`** | Rejected (**400**) — prevents open redirects to attacker-controlled hosts. |
-| **Absolute `callback_url`** | Allowed; `redirect_uri` query must match the **same origin** (scheme + host) if both are sent. |
+| **Absolute `callback_url`** | Allowed when it is `http` or `https`. |
 
 Configure a fixed **`callback_url`** (e.g. `https://homer.example.org/`) in production. Do not rely on user-supplied absolute `redirect_uri` values.
 
