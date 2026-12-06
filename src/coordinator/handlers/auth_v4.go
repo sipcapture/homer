@@ -257,7 +257,10 @@ func (h *AuthHandler) V4OAuth2TokenExchange(c echo.Context) error {
 	if !ok {
 		return writeError(c, http.StatusUnauthorized, "Unauthorized", "Invalid or expired token")
 	}
+	return h.writeOAuthLogin(c, username, isAdmin)
+}
 
+func (h *AuthHandler) writeOAuthLogin(c echo.Context, username string, isAdmin bool) error {
 	jwtToken, _, err := h.generateToken(username, isAdmin, false)
 	if err != nil {
 		return writeError(c, http.StatusInternalServerError, "Server Error", "Failed to generate token")

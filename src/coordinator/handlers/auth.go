@@ -42,6 +42,7 @@ type AuthHandler struct {
 	ldapAuth       *services.LDAPAuthService
 	sessionStore   *SessionStore
 	oneTimeStore   *OneTimeTokenStore
+	oauthLink      *OAuthLinkStore
 	avatarStore    *AvatarStore
 	providers      []OAuthProvider
 	oauthState     *OAuthStateStore
@@ -75,6 +76,8 @@ type OAuthProvider struct {
 	ProfileURL        string
 	UsePKCE           bool
 	SkipAutoProvision bool
+	LinkByEmail       bool
+	Issuer            string
 	AdminGroups       []string
 	GroupClaim        string
 }
@@ -126,6 +129,7 @@ func NewAuthHandlerWithUserService(
 		ldapAuth:             ldapAuth,
 		sessionStore:         NewSessionStore(),
 		oneTimeStore:         NewOneTimeTokenStore(),
+		oauthLink:            NewOAuthLinkStore(),
 		avatarStore:          NewAvatarStore(24 * time.Hour),
 		oauthState:           NewOAuthStateStore(),
 		providers:            providers,

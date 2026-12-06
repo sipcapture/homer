@@ -8,6 +8,7 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -29,41 +30,47 @@ func NewUsersHandler(userService *services.UserService) *UsersHandler {
 }
 
 type UserCreateRequest struct {
-	Username   string `json:"username"`
-	PartID     int    `json:"partid"`
-	Email      string `json:"email"`
-	Password   string `json:"password"`
-	Name       string `json:"name"`
-	Enabled    *bool  `json:"enabled"`
-	FirstName  string `json:"firstname"`
-	LastName   string `json:"lastname"`
-	Department string `json:"department"`
-	UserGroup  string `json:"user_group"`
+	Username     string `json:"username"`
+	PartID       int    `json:"partid"`
+	Email        string `json:"email"`
+	Password     string `json:"password"`
+	Name         string `json:"name"`
+	Enabled      *bool  `json:"enabled"`
+	FirstName    string `json:"firstname"`
+	LastName     string `json:"lastname"`
+	Department   string `json:"department"`
+	UserGroup    string `json:"user_group"`
+	OAuthIssuer  string `json:"oauth_issuer"`
+	OAuthSubject string `json:"oauth_subject"`
 }
 
 type UserPatchRequest struct {
-	PartID     *int    `json:"partid"`
-	Email      *string `json:"email"`
-	Password   *string `json:"password"`
-	Name       *string `json:"name"`
-	Enabled    *bool   `json:"enabled"`
-	FirstName  *string `json:"firstname"`
-	LastName   *string `json:"lastname"`
-	Department *string `json:"department"`
-	UserGroup  *string `json:"user_group"`
+	PartID       *int    `json:"partid"`
+	Email        *string `json:"email"`
+	Password     *string `json:"password"`
+	Name         *string `json:"name"`
+	Enabled      *bool   `json:"enabled"`
+	FirstName    *string `json:"firstname"`
+	LastName     *string `json:"lastname"`
+	Department   *string `json:"department"`
+	UserGroup    *string `json:"user_group"`
+	OAuthIssuer  *string `json:"oauth_issuer"`
+	OAuthSubject *string `json:"oauth_subject"`
 }
 
 type UserV4 struct {
-	GUID       string `json:"guid,omitempty"`
-	Username   string `json:"username,omitempty"`
-	Name       string `json:"name,omitempty"`
-	PartID     int    `json:"partid,omitempty"`
-	Email      string `json:"email,omitempty"`
-	Enabled    bool   `json:"enabled,omitempty"`
-	FirstName  string `json:"firstname,omitempty"`
-	LastName   string `json:"lastname,omitempty"`
-	Department string `json:"department,omitempty"`
-	UserGroup  string `json:"user_group,omitempty"`
+	GUID         string `json:"guid,omitempty"`
+	Username     string `json:"username,omitempty"`
+	Name         string `json:"name,omitempty"`
+	PartID       int    `json:"partid,omitempty"`
+	Email        string `json:"email,omitempty"`
+	Enabled      bool   `json:"enabled,omitempty"`
+	FirstName    string `json:"firstname,omitempty"`
+	LastName     string `json:"lastname,omitempty"`
+	Department   string `json:"department,omitempty"`
+	UserGroup    string `json:"user_group,omitempty"`
+	OAuthIssuer  string `json:"oauth_issuer,omitempty"`
+	OAuthSubject string `json:"oauth_subject,omitempty"`
 }
 
 type UserResponseV4 struct {
@@ -136,12 +143,25 @@ func (h *UsersHandler) V4UsersCreate(c echo.Context) error {
 		enabled = *req.Enabled
 	}
 
+	if err := validateOAuthLinkPair(req.OAuthIssuer, req.OAuthSubject); err != nil {
+		return writeError(c, http.StatusBadRequest, "Bad Request", err.Error())
+	}
+
 	id, err := h.userService.CreateUser(c.Request().Context(), req.Username, req.Password, req.Email, strings.TrimSpace(req.Name), isAdmin, enabled)
 	if err != nil {
 		if err == passwordhash.ErrDefaultSipcapturePassword {
 			return writeError(c, http.StatusBadRequest, "Bad Request", "Choose a password other than the historical default")
 		}
 		return writeError(c, http.StatusInternalServerError, "Server Error", "Failed to create user")
+	}
+	if strings.TrimSpace(req.OAuthIssuer) != "" {
+		if err := h.userService.SetOAuthIdentity(c.Request().Context(), id, req.OAuthIssuer, req.OAuthSubject); err != nil {
+			_, _ = h.userService.DeleteUser(c.Request().Context(), id)
+			if errors.Is(err, services.ErrOAuthIdentityTaken) {
+				return writeError(c, http.StatusConflict, "Conflict", "oauth identity already linked to another user")
+			}
+			return writeError(c, http.StatusBadRequest, "Bad Request", "Invalid oauth issuer or subject")
+		}
 	}
 
 	resp := IdResponseV4{
@@ -193,9 +213,19 @@ func (h *UsersHandler) V4UsersUpdate(c echo.Context) error {
 	}
 
 	// Non-admins may update their own profile fields, but must not elevate
-	// privileges or change account activation state (GHSA-24vc-w334-95wm).
-	if !adminCaller && (req.UserGroup != nil || req.Enabled != nil) {
-		return writeError(c, http.StatusForbidden, "Forbidden", "Only administrators can change user_group or enabled")
+	// privileges, change account activation, or attach an OAuth identity
+	// (GHSA-24vc-w334-95wm, GHSA-mfw7-7fpw-5g2h).
+	if !adminCaller && (req.UserGroup != nil || req.Enabled != nil || req.OAuthIssuer != nil || req.OAuthSubject != nil) {
+		return writeError(c, http.StatusForbidden, "Forbidden", "Only administrators can change user_group, enabled, or oauth identity")
+	}
+	linkRequested := req.OAuthIssuer != nil || req.OAuthSubject != nil
+	if linkRequested && (req.OAuthIssuer == nil || req.OAuthSubject == nil) {
+		return writeError(c, http.StatusBadRequest, "Bad Request", "oauth_issuer and oauth_subject must be set together")
+	}
+	if linkRequested {
+		if err := validateOAuthLinkPair(*req.OAuthIssuer, *req.OAuthSubject); err != nil {
+			return writeError(c, http.StatusBadRequest, "Bad Request", err.Error())
+		}
 	}
 
 	var isAdminValue *bool
@@ -209,16 +239,28 @@ func (h *UsersHandler) V4UsersUpdate(c echo.Context) error {
 
 	updated, err := h.userService.UpdateUser(c.Request().Context(), userID, req.Email, req.Password, req.Name, isAdminValue, req.Enabled)
 	if err != nil {
-		if err.Error() == "no fields to update" {
+		if err.Error() == "no fields to update" && !linkRequested {
 			return writeError(c, http.StatusBadRequest, "Bad Request", "No fields to update")
 		}
-		if err == passwordhash.ErrDefaultSipcapturePassword {
-			return writeError(c, http.StatusBadRequest, "Bad Request", "Choose a password other than the historical default")
+		if err.Error() != "no fields to update" {
+			if err == passwordhash.ErrDefaultSipcapturePassword {
+				return writeError(c, http.StatusBadRequest, "Bad Request", "Choose a password other than the historical default")
+			}
+			return writeError(c, http.StatusInternalServerError, "Server Error", "Failed to update user")
 		}
-		return writeError(c, http.StatusInternalServerError, "Server Error", "Failed to update user")
-	}
-	if !updated {
+	} else if !updated && !linkRequested {
 		return writeError(c, http.StatusNotFound, "Not Found", "User not found")
+	}
+	if linkRequested {
+		if err := h.userService.SetOAuthIdentity(c.Request().Context(), userID, *req.OAuthIssuer, *req.OAuthSubject); err != nil {
+			if err.Error() == "user not found" {
+				return writeError(c, http.StatusNotFound, "Not Found", "User not found")
+			}
+			if errors.Is(err, services.ErrOAuthIdentityTaken) {
+				return writeError(c, http.StatusConflict, "Conflict", "oauth identity already linked to another user")
+			}
+			return writeError(c, http.StatusBadRequest, "Bad Request", "Invalid oauth issuer or subject")
+		}
 	}
 
 	resp := IdResponseV4{
@@ -398,11 +440,22 @@ func mapUserToV4(user *services.User) UserV4 {
 		group = "admin"
 	}
 	return UserV4{
-		GUID:      strconv.FormatInt(user.ID, 10),
-		Username:  user.Username,
-		Name:      user.Name,
-		Email:     user.Email,
-		Enabled:   user.IsActive,
-		UserGroup: group,
+		GUID:         strconv.FormatInt(user.ID, 10),
+		Username:     user.Username,
+		Name:         user.Name,
+		Email:        user.Email,
+		Enabled:      user.IsActive,
+		UserGroup:    group,
+		OAuthIssuer:  user.OAuthIssuer,
+		OAuthSubject: user.OAuthSubject,
 	}
+}
+
+func validateOAuthLinkPair(issuer, subject string) error {
+	issuer = strings.TrimSpace(issuer)
+	subject = strings.TrimSpace(subject)
+	if (issuer == "") != (subject == "") {
+		return errors.New("oauth_issuer and oauth_subject must both be set or both be empty")
+	}
+	return nil
 }

@@ -49,6 +49,8 @@ interface UserForm {
   password: string
   user_group: string
   enabled: boolean
+  oauth_issuer: string
+  oauth_subject: string
 }
 
 interface UserRow {
@@ -58,6 +60,8 @@ interface UserRow {
   email?: string
   user_group?: string
   enabled?: boolean
+  oauth_issuer?: string
+  oauth_subject?: string
 }
 
 interface UsersPanelProps {
@@ -183,6 +187,27 @@ export default function UsersPanel({
           </SelectContent>
         </Select>
       </Field>
+      <Field label="OAuth issuer">
+        <Input
+          value={userForm.oauth_issuer}
+          onChange={(e) => onUserFormChange('oauth_issuer', e.target.value)}
+          placeholder="https://idp.example/realms/corp"
+          autoComplete="off"
+          name={isEdit ? 'edit-user-oauth-issuer' : 'create-user-oauth-issuer'}
+        />
+      </Field>
+      <Field label="OAuth subject">
+        <Input
+          value={userForm.oauth_subject}
+          onChange={(e) => onUserFormChange('oauth_subject', e.target.value)}
+          placeholder="IdP sub claim"
+          autoComplete="off"
+          name={isEdit ? 'edit-user-oauth-subject' : 'create-user-oauth-subject'}
+        />
+      </Field>
+      <p className="col-span-full text-xs text-muted-foreground">
+        Set both issuer and subject to link an identity provider account. Leave both empty for a local password account. Clearing both on save removes the link.
+      </p>
       <Field label="Enabled">
         <Select
           value={userForm.enabled ? 'true' : 'false'}

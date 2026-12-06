@@ -18,7 +18,9 @@
       "scopes": ["openid", "email", "profile", "User.Read"],
       "use_pkce": false,
       "callback_url": "https://homer.example.com/",
+      "issuer": "https://login.microsoftonline.com/{tenant}/v2.0",
       "auto_redirect": true,
+      "link_by_email": false,
       "skip_auto_provision": true,
       "admin_groups": ["Homer-Admins"],
       "group_claim": "groups"

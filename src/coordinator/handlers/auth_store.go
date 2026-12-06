@@ -85,6 +85,102 @@ func (s *OneTimeTokenStore) Put(token, username string, isAdmin bool, ttl time.D
 	}
 }
 
+const maxOAuthLinkAttempts = 5
+
+// oauthLinkPending is a short-lived proof that an OAuth callback matched an
+// existing unbound local account. It is not a session.
+type oauthLinkPending struct {
+	Username       string
+	Issuer         string
+	Subject        string
+	Email          string
+	Display        string
+	StaffAdmin     bool
+	AllowProvision bool
+	Attempts       int
+	ExpiresAt      time.Time
+}
+
+// OAuthLinkStore keeps password-proof link tokens in memory.
+// A link token must never be accepted by the one-time login exchange.
+type OAuthLinkStore struct {
+	mu      sync.Mutex
+	entries map[string]oauthLinkPending
+}
+
+func NewOAuthLinkStore() *OAuthLinkStore {
+	return &OAuthLinkStore{entries: make(map[string]oauthLinkPending)}
+}
+
+func (s *OAuthLinkStore) Put(token string, entry oauthLinkPending, ttl time.Duration) {
+	if s == nil || token == "" {
+		return
+	}
+	entry.ExpiresAt = time.Now().Add(ttl)
+	entry.Attempts = 0
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries[token] = entry
+}
+
+func (s *OAuthLinkStore) peek(token string) (oauthLinkPending, bool) {
+	entry, ok := s.entries[token]
+	if !ok {
+		return oauthLinkPending{}, false
+	}
+	if time.Now().After(entry.ExpiresAt) {
+		delete(s.entries, token)
+		return oauthLinkPending{}, false
+	}
+	return entry, true
+}
+
+// Peek returns a still-valid link token without consuming it.
+func (s *OAuthLinkStore) Peek(token string) (oauthLinkPending, bool) {
+	if s == nil || token == "" {
+		return oauthLinkPending{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.peek(token)
+}
+
+// Consume removes a still-valid link token.
+func (s *OAuthLinkStore) Consume(token string) (oauthLinkPending, bool) {
+	if s == nil || token == "" {
+		return oauthLinkPending{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.peek(token)
+	if !ok {
+		return oauthLinkPending{}, false
+	}
+	delete(s.entries, token)
+	return entry, true
+}
+
+// RecordFailure counts a wrong password. After maxOAuthLinkAttempts the token
+// is deleted and remaining is 0. ok is false when the token is missing.
+func (s *OAuthLinkStore) RecordFailure(token string) (remaining int, ok bool) {
+	if s == nil || token == "" {
+		return 0, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, found := s.peek(token)
+	if !found {
+		return 0, false
+	}
+	entry.Attempts++
+	if entry.Attempts >= maxOAuthLinkAttempts {
+		delete(s.entries, token)
+		return 0, true
+	}
+	s.entries[token] = entry
+	return maxOAuthLinkAttempts - entry.Attempts, true
+}
+
 func (s *OneTimeTokenStore) Consume(token string) (string, bool, bool) {
 	if token == "" {
 		return "", false, false

@@ -75,6 +75,9 @@ interface LoginPageProps {
   oauthProviders: OAuthLoginProvider[]
   /** If set, immediately redirect to OAuth (homer-app auto_redirect). */
   autoOAuthProvider: string | null
+  /** Set when the IdP username matches an unbound Homer account. */
+  oauthLink?: { token: string; account: string; allowCreate: boolean } | null
+  onOAuthLinked?: () => void
   onLogin: (token: string, remember?: boolean) => void
   onOAuth2: (provider: string) => void
 }
@@ -84,6 +87,8 @@ export function LoginPage({
   passwordAuthMethods,
   oauthProviders,
   autoOAuthProvider,
+  oauthLink = null,
+  onOAuthLinked,
   onLogin,
   onOAuth2,
 }: LoginPageProps) {
@@ -92,6 +97,7 @@ export function LoginPage({
   const [error, setError] = useState("")
   const [loading, setLoading] = useState(false)
   const [rememberMe, setRememberMe] = useState(false)
+  const [linkPassword, setLinkPassword] = useState("")
 
   const enabledPwd = useMemo(
     () => passwordAuthMethods.filter((m) => m.enable),
@@ -112,10 +118,45 @@ export function LoginPage({
 
   const oauthRedirected = useRef(false)
   useEffect(() => {
-    if (!autoOAuthProvider || oauthRedirected.current) return
+    if (oauthLink || !autoOAuthProvider || oauthRedirected.current) return
     oauthRedirected.current = true
     onOAuth2(autoOAuthProvider)
-  }, [autoOAuthProvider, onOAuth2])
+  }, [autoOAuthProvider, oauthLink, onOAuth2])
+
+  const finishOAuthLink = async (body: Record<string, unknown>) => {
+    if (!oauthLink) return
+    setError("")
+    setLoading(true)
+    try {
+      const res = await fetch(`${apiBase}/auth/oauth2/link`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ ...body, token: oauthLink.token }),
+      })
+      if (!res.ok) {
+        let detail = `Link failed (${res.status})`
+        try {
+          const payload = await res.json()
+          if (payload?.error?.detail) detail = payload.error.detail
+          else if (payload?.error?.title) detail = payload.error.title
+        } catch { /* ignore */ }
+        setError(detail)
+        return
+      }
+      const payload = await res.json()
+      const token = payload?.data?.token || ""
+      if (!token) {
+        setError("Token missing in server response")
+        return
+      }
+      onOAuthLinked?.()
+    } catch (err) {
+      setError(`Connection failed: ${(err as Error).message}`)
+    } finally {
+      setLoading(false)
+    }
+  }
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
@@ -204,12 +245,66 @@ export function LoginPage({
 
         <Card className="w-full overflow-hidden rounded-lg border-border/40 bg-card/85 shadow-xl shadow-black/10 ring-1 ring-border/30 backdrop-blur-md dark:bg-card/70 dark:shadow-black/30">
           <CardHeader className="space-y-1 border-b border-border/40 pb-4">
-            <CardTitle className="font-heading text-lg tracking-tight">Sign in</CardTitle>
+            <CardTitle className="font-heading text-lg tracking-tight">
+              {oauthLink ? "Link account" : "Sign in"}
+            </CardTitle>
             <p className="text-[11px] text-muted-foreground">
-              {oauthOnly ? "Continue with your identity provider" : "Use your deployment credentials"}
+              {oauthLink
+                ? "This identity provider account is not linked yet"
+                : oauthOnly
+                  ? "Continue with your identity provider"
+                  : "Use your deployment credentials"}
             </p>
           </CardHeader>
           <CardContent className="pt-5">
+            {oauthLink && (
+              <form
+                className="mb-5 flex flex-col gap-4"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  if (!linkPassword) {
+                    setError("Password is required")
+                    return
+                  }
+                  void finishOAuthLink({ password: linkPassword })
+                }}
+              >
+                <p className="text-xs text-muted-foreground">
+                  Enter the Homer password for{" "}
+                  <span className="font-medium text-foreground">{oauthLink.account || "this user"}</span>{" "}
+                  to link this identity once. A matching name alone does not sign in.
+                </p>
+                <FloatingAuthField
+                  id="oauth-link-password"
+                  label="Homer password"
+                  type="password"
+                  value={linkPassword}
+                  onChange={setLinkPassword}
+                  autoComplete="current-password"
+                  autoFocus
+                  disabled={loading}
+                />
+                <Button type="submit" disabled={loading} className="h-10 w-full">
+                  {loading ? "Linking..." : "Link and sign in"}
+                </Button>
+                {oauthLink.allowCreate ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={loading}
+                    className="h-10 w-full"
+                    onClick={() => void finishOAuthLink({ create: true })}
+                  >
+                    Continue as a new user
+                  </Button>
+                ) : (
+                  <p className="text-xs text-muted-foreground">
+                    If this account has no Homer password, an administrator must set its OAuth issuer and subject.
+                  </p>
+                )}
+              </form>
+            )}
+
             {error && (
               <Alert variant="destructive" className="mb-5 rounded-md">
                 <AlertDescription className="text-xs">{error}</AlertDescription>
