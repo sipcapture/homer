@@ -36,6 +36,9 @@ import { LoginPage } from './LoginPage'
 import { ForcePasswordChange } from './ForcePasswordChange'
 import { parseLoginProvidersPayload, type PasswordAuthMethodRow, type OAuthLoginProvider } from './loginProviders'
 import { toast } from 'sonner'
+
+/** Survives the Strict Mode effect remount after the callback query is stripped. */
+let pendingOAuthLink: { token: string; account: string; allowCreate: boolean } | null = null
 import {
   clearAuthToken,
   exchangeOAuthOneTimeAndPersist,
@@ -70,6 +73,8 @@ function App() {
     password: '',
     user_group: 'user',
     enabled: true,
+    oauth_issuer: '',
+    oauth_subject: '',
   })
   const [filters, setFilters] = useState<any>({
     search: '',
@@ -84,6 +89,7 @@ function App() {
   const [passwordAuthMethods, setPasswordAuthMethods] = useState<PasswordAuthMethodRow[]>([])
   const [oauthProviders, setOauthProviders] = useState<OAuthLoginProvider[]>([])
   const [autoOAuthProvider, setAutoOAuthProvider] = useState<string | null>(null)
+  const [oauthLink, setOauthLink] = useState<{ token: string; account: string; allowCreate: boolean } | null>(null)
   const role = useMemo(() => detectRole(me), [me])
   const usersPerms = useMemo(() => getSectionPerms(role, 'users'), [role])
   const mustChangePassword = !!me?.must_change_password
@@ -326,6 +332,8 @@ function App() {
       password: '',
       user_group: 'user',
       enabled: true,
+      oauth_issuer: '',
+      oauth_subject: '',
     })
   }
 
@@ -342,6 +350,8 @@ function App() {
       password: '',
       user_group: user.user_group || 'user',
       enabled: user.enabled !== false,
+      oauth_issuer: user.oauth_issuer || '',
+      oauth_subject: user.oauth_subject || '',
     })
   }
 
@@ -355,20 +365,31 @@ function App() {
       toast.error('Username, email, and password are required')
       return
     }
+    const oauthIssuer = String(userForm.oauth_issuer || '').trim()
+    const oauthSubject = String(userForm.oauth_subject || '').trim()
+    if ((oauthIssuer === '') !== (oauthSubject === '')) {
+      toast.error('OAuth issuer and subject must both be set, or both left empty')
+      return
+    }
     setSavingUser(true)
     try {
+      const body: Record<string, unknown> = {
+        username: userForm.username,
+        name: String(userForm.name || '').trim(),
+        email: userForm.email,
+        password: userForm.password,
+        user_group: userForm.user_group,
+        enabled: userForm.enabled,
+      }
+      if (oauthIssuer && oauthSubject) {
+        body.oauth_issuer = oauthIssuer
+        body.oauth_subject = oauthSubject
+      }
       const res = await fetch(`${apiBase}/users`, {
         method: 'POST',
         headers: { ...authHeader, 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({
-          username: userForm.username,
-          name: String(userForm.name || '').trim(),
-          email: userForm.email,
-          password: userForm.password,
-          user_group: userForm.user_group,
-          enabled: userForm.enabled,
-        }),
+        body: JSON.stringify(body),
       })
       if (!res.ok) {
         const message = await parseError(res)
@@ -393,12 +414,21 @@ function App() {
     if (!token || !editingUser?.guid) return
     setSavingUser(true)
     try {
+      const oauthIssuer = String(userForm.oauth_issuer || '').trim()
+      const oauthSubject = String(userForm.oauth_subject || '').trim()
+      if ((oauthIssuer === '') !== (oauthSubject === '')) {
+        toast.error('OAuth issuer and subject must both be set, or both left empty')
+        setSavingUser(false)
+        return
+      }
       const payload: any = {}
       if (userForm.email) payload.email = userForm.email
       if (userForm.password) payload.password = userForm.password
       if (userForm.user_group) payload.user_group = userForm.user_group
       payload.enabled = userForm.enabled
       payload.name = String(userForm.name || '').trim()
+      payload.oauth_issuer = oauthIssuer
+      payload.oauth_subject = oauthSubject
 
       const res = await fetch(`${apiBase}/users/${editingUser.guid}`, {
         method: 'PATCH',
@@ -490,6 +520,21 @@ function App() {
     if (oauthErr) {
       toast.error(oauthErr)
       window.history.replaceState({}, '', window.location.pathname + window.location.hash)
+      return
+    }
+    const linkToken = params.get('oauth_link')
+    if (linkToken) {
+      pendingOAuthLink = {
+        token: linkToken,
+        account: params.get('oauth_account') || '',
+        allowCreate: params.get('oauth_link_create') === '1',
+      }
+      setOauthLink(pendingOAuthLink)
+      window.history.replaceState({}, '', window.location.pathname + window.location.hash)
+      return
+    }
+    if (pendingOAuthLink) {
+      setOauthLink(pendingOAuthLink)
       return
     }
     const oneTime = params.get('token')
@@ -607,7 +652,14 @@ function App() {
               apiBase={apiBase}
               passwordAuthMethods={passwordAuthMethods}
               oauthProviders={oauthProviders}
-              autoOAuthProvider={autoOAuthProvider}
+              autoOAuthProvider={oauthLink ? null : autoOAuthProvider}
+              oauthLink={oauthLink}
+              onOAuthLinked={() => {
+                pendingOAuthLink = null
+                setOauthLink(null)
+                setToken(COOKIE_SESSION_MARKER)
+                toast.success('Linked identity provider account')
+              }}
               onLogin={persistToken}
               onOAuth2={loginOAuth2}
             />

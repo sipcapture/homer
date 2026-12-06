@@ -91,7 +91,9 @@ func EnsureSettingsSchema(db *sql.DB) error {
 			is_admin BOOLEAN,
 			is_active BOOLEAN,
 			created_at TIMESTAMP,
-			updated_at TIMESTAMP
+			updated_at TIMESTAMP,
+			oauth_issuer VARCHAR,
+			oauth_subject VARCHAR
 		)`,
 		fmt.Sprintf(`CREATE SEQUENCE IF NOT EXISTS %s`, userPreferencesSeq),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
@@ -283,6 +285,8 @@ func EnsureSettingsSchema(db *sql.DB) error {
 func settingsUsersOptionalColumns() []string {
 	return []string{
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name VARCHAR`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS oauth_issuer VARCHAR`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS oauth_subject VARCHAR`,
 	}
 }
 

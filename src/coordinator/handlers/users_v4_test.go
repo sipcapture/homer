@@ -134,3 +134,65 @@ func TestV4UsersUpdate_AdminCanChangeUserGroup(t *testing.T) {
 		t.Fatal("admin update did not grant admin role")
 	}
 }
+
+func TestV4UsersUpdate_NonAdminCannotSetOAuthIdentity(t *testing.T) {
+	h, auth, userID := newTestUsersHandler(t)
+	e := echo.New()
+
+	body := `{"oauth_issuer":"https://idp.example/realms/corp","oauth_subject":"alice-sub"}`
+	req := httptest.NewRequest(http.MethodPatch, "/api/v4/users/"+strconv.FormatInt(userID, 10), strings.NewReader(body))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	rec := httptest.NewRecorder()
+	c := e.NewContext(req, rec)
+	c.SetParamNames("userId")
+	c.SetParamValues(strconv.FormatInt(userID, 10))
+	setJWTOnContext(t, c, auth, "alice", false)
+
+	if err := h.V4UsersUpdate(c); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status: got %d want 403 body=%s", rec.Code, rec.Body.String())
+	}
+	user, err := h.userService.GetUserByID(context.Background(), userID)
+	if err != nil || user == nil {
+		t.Fatal(err)
+	}
+	if user.OAuthSubject != "" || user.OAuthIssuer != "" {
+		t.Fatalf("identity was stored: %+v", user)
+	}
+}
+
+func TestV4UsersUpdate_AdminLinkIsTheLoginKey(t *testing.T) {
+	h, auth, aliceID := newTestUsersHandler(t)
+	e := echo.New()
+	body := `{"oauth_issuer":"https://idp.example/realms/corp","oauth_subject":"alice-sub"}`
+	req := httptest.NewRequest(http.MethodPatch, "/api/v4/users/"+strconv.FormatInt(aliceID, 10), strings.NewReader(body))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	rec := httptest.NewRecorder()
+	c := e.NewContext(req, rec)
+	c.SetParamNames("userId")
+	c.SetParamValues(strconv.FormatInt(aliceID, 10))
+	setJWTOnContext(t, c, auth, "admin", true)
+	if err := h.V4UsersUpdate(c); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status: got %d want 200 body=%s", rec.Code, rec.Body.String())
+	}
+
+	// The IdP username is admin, but the subject is Alice's. The session is Alice, not the local admin.
+	u, err := auth.resolveOrProvisionOAuthUser(context.Background(), &OAuthProvider{}, oauthLoginIdentity{
+		Issuer:   "https://idp.example/realms/corp/",
+		Subject:  "alice-sub",
+		Username: "admin",
+		Email:    "attacker@evil.test",
+		Display:  "Attacker",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Username != "alice" || u.IsAdmin {
+		t.Fatalf("linked user: %+v", u)
+	}
+}

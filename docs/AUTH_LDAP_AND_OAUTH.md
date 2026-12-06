@@ -348,10 +348,19 @@ Configure a fixed **`callback_url`** (e.g. `https://homer.example.org/`) in prod
 
 ### User mapping and provisioning
 
-- **Username** for JWT: `preferred_username` if present; else email with `@` replaced by `_`; else `oidc-<sub>`.
-- Existing users are matched by **username** first, then by **email**.
-- If no user exists and **`skip_auto_provision`** is `false` (default), a new DuckDB user is created with a random password hash (OAuth-only; password login is not intended for that row).
+Homer links an OAuth login to a DuckDB user by the OIDC pair **`iss` + `sub`** only. `preferred_username` and email are not login keys. A matching local name, including the bootstrap user **`admin`**, does not sign that identity in and does not copy the local **`is_admin`** flag.
+
+- **`sub`** comes from userinfo, or from the ID token when userinfo omits it. The two must agree when both are present. Login fails when `sub` is missing.
+- **`iss`** comes from userinfo, then the ID token (they must agree), then **`oauth2_provider.issuer`**, then a stable value derived from **`token_url`**. Set **`issuer`** to the provider's issuer string. Trailing slashes are ignored.
+- The ID token is read only from the token-endpoint response. Homer does not accept an ID token supplied by the browser.
+- **Username** for a newly created row: `preferred_username` if present; else email with `@` replaced by `_`; else `oidc-<sub>`. If that name is already taken by a different linked identity, the new row is named `oidc-<sub>` instead.
+- If the name matches an **unbound** local account, Homer does not create a session. The browser is redirected to **`callback_url`** with **`?oauth_link=`** and **`?oauth_account=`**. `POST /api/v4/auth/oauth2/link` with that token and the **local password** stores the binding. The account name is taken from the token, not from the client. After five wrong passwords the token is discarded.
+- When **`skip_auto_provision`** is false, the same page can create a **separate** user (`oauth_link_create=1`, body `{"token","create":true}`). That user is not the existing account. **`is_admin`** is set only from **`admin_groups`**.
+- **`link_by_email`** (default **false**): if `email_verified` is true, Homer may attach the identity to an existing **non-admin** user with the same email and an empty binding. Admin accounts are never matched by email.
+- An administrator can set **`oauth_issuer`** and **`oauth_subject`** on `POST`/`PATCH /api/v4/users` (both required, or both empty to clear). The pair must be unique.
 - **`admin_groups`** matching uses the **`group_claim`** list from userinfo. Values may be plain strings or objects with a **`name`** (or **`group_name`**) field; configure Authentik scope mappings so the claim you read actually contains the same strings as in **`admin_groups`** (including spaces). If login works but admin does not, inspect the raw userinfo JSON first. With **`log.level`** set to **`debug`**, the coordinator logs one line **`oauth2 admin group check`** (claim key, whether the claim exists, parsed groups, configured `admin_groups`, and `admin_match`) after each successful profile fetch when `admin_groups` is non-empty.
+
+**Upgrades:** rows created before this binding have empty `oauth_issuer` / `oauth_subject`. The next login does not enter those accounts by name. Users who know their Homer password link once. Auto-provisioned users (random password) need an administrator to set `iss` and `sub`, or they continue as a new user when provisioning is enabled. That new user does not inherit the old account.
 
 ### OAuth-only login (hide username/password)
 
@@ -405,10 +414,10 @@ For Azure, include **`User.Read`** in **`scopes`** (see sample JSON) so Graph ca
 
 ### Pre-provisioned OAuth users (`skip_auto_provision`)
 
-When **`skip_auto_provision`** is **`true`**, OAuth login succeeds only if the IdP user already exists in DuckDB (matched by **username** first, then **email**). No new row is created on login.
+When **`skip_auto_provision`** is **`true`**, OAuth login succeeds only if this **`iss` + `sub`** is already stored on a DuckDB user, or the user proves that account's password once. No new row is created.
 
 1. Sign in once as admin (before enabling OAuth-only, or via break-glass config).
-2. Create users in **Settings → Users**, or via **`POST /api/v4/users`**.
+2. Create users in **Settings → Users**, or via **`POST /api/v4/users`**, and set **`oauth_issuer`** and **`oauth_subject`** to the IdP `iss` and `sub`.
 3. Set **`skip_auto_provision: true`** on **`oauth2_provider`** and restart.
 
 Docker:
@@ -417,7 +426,7 @@ Docker:
 HOMER_COORDINATOR_OAUTH2_PROVIDER_SKIP_AUTO_PROVISION: "true"
 ```
 
-If the user is missing, the callback redirects with **`?oauth_error=no matching user and skip_auto_provision is true`**.
+If the identity is not linked and the IdP username does not match an unbound account, the callback redirects with **`?oauth_error=oauth identity is not linked to a Homer user`**. A username match redirects with **`?oauth_link=`** so the user can prove the local password. "Continue as a new user" is not offered.
 
 Combined Azure-only + no auto-provision:
 

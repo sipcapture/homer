@@ -15,7 +15,9 @@
       "scopes": ["openid", "email", "profile"],
       "use_pkce": true,
       "callback_url": "https://homer.example.com/",
+      "issuer": "https://auth.example.com/application/o/homer/",
       "auto_redirect": false,
+      "link_by_email": false,
       "skip_auto_provision": false,
       "admin_groups": ["homer-admins"],
       "group_claim": "groups"

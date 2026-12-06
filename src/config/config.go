@@ -1209,7 +1209,17 @@ type OAuthProviderConfig struct {
 	ProfileURL   string   `json:"profile_url" mapstructure:"profile_url"`
 	Scopes       []string `json:"scopes" mapstructure:"scopes"`
 	UsePKCE      bool     `json:"use_pkce" mapstructure:"use_pkce"`
-	// SkipAutoProvision when true: user must already exist in DuckDB (matched by username or email).
+	// Issuer is the OIDC issuer (the iss claim). Used when userinfo and the ID
+	// token both omit iss. Trailing slashes are ignored. Set this to the
+	// provider's issuer string so the binding stays stable.
+	Issuer string `json:"issuer" mapstructure:"issuer"`
+	// LinkByEmail, when true, attaches a verified (email_verified) address to
+	// an existing non-admin user that has no OAuth binding yet. Default false.
+	// Admin accounts are never matched this way.
+	LinkByEmail bool `json:"link_by_email" mapstructure:"link_by_email" default:"false"`
+	// SkipAutoProvision when true: a login succeeds only when this iss+sub is
+	// already linked, or the user proves the local password once. Username and
+	// email are not login keys. No new row is created.
 	SkipAutoProvision bool     `json:"skip_auto_provision" mapstructure:"skip_auto_provision"`
 	AdminGroups       []string `json:"admin_groups" mapstructure:"admin_groups"`
 	GroupClaim        string   `json:"group_claim" mapstructure:"group_claim"`

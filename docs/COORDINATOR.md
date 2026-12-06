@@ -341,8 +341,10 @@ Single optional OAuth2 IdP object (`OAuthProviderConfig` in `src/config/config.g
 | `profile_url` | string | UserInfo / profile GET URL |
 | `scopes` | string[] | Optional; default `openid`, `email` |
 | `use_pkce` | bool | Public clients: set true; `client_secret` may be empty |
-| `callback_url` | string | Browser redirect after callback with `?token=` or `?oauth_error=` |
-| `skip_auto_provision` | bool | If true, user must pre-exist in DuckDB |
+| `callback_url` | string | Browser redirect after callback with `?token=`, `?oauth_link=`, or `?oauth_error=` |
+| `issuer` | string | OIDC `iss`. Used when userinfo and the ID token omit `iss` |
+| `link_by_email` | bool | Default false. Verified email may link a non-admin user with no binding. Never links `admin` |
+| `skip_auto_provision` | bool | If true, login requires an existing `iss`+`sub` link or a one-time local password proof. No new user is created |
 | `admin_groups` | string[] | Profile group claim values that grant admin JWT |
 | `group_claim` | string | JSON claim for groups (default `groups`) |
 | `auto_redirect` | bool | If true, UI may redirect immediately to this provider |

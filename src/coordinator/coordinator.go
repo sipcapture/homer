@@ -417,6 +417,7 @@ func (c *Coordinator) setupRoutes() {
 		publicV4.GET("/auth/oauth2/:provider/redirect", authHandler.V4OAuth2Redirect)
 		publicV4.GET("/auth/oauth2/:provider/callback", authHandler.V4OAuth2Callback)
 		publicV4.POST("/auth/oauth2/token", authHandler.V4OAuth2TokenExchange)
+		publicV4.POST("/auth/oauth2/link", authHandler.V4OAuth2Link)
 		publicV4.GET("/openapi.json", c.openapiHandler)
 		// Unauthenticated export by share id (same body as authenticated export, stored server-side).
 		publicV4.GET("/share/transactions/export/text/:shareId", searchHandler.V4ShareTransactionExportText)
@@ -607,6 +608,8 @@ func mapOAuthProvider(p *config.OAuthProviderConfig) []handlers.OAuthProvider {
 		ProfileURL:        strings.TrimSpace(p.ProfileURL),
 		UsePKCE:           p.UsePKCE,
 		SkipAutoProvision: p.SkipAutoProvision,
+		LinkByEmail:       p.LinkByEmail,
+		Issuer:            strings.TrimSpace(p.Issuer),
 		AdminGroups:       adminGroups,
 		GroupClaim:        groupClaim,
 	}}
