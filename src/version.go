@@ -24,7 +24,7 @@ import (
 // Version information for homer-core
 var (
 	// VERSION_APPLICATION is the application version
-	VERSION_APPLICATION = "11.0.386"
+	VERSION_APPLICATION = "11.0.387"
 
 	// BuildDate is the build date
 	BuildDate = ""
