@@ -74,6 +74,33 @@ func TestV4UsersUpdate_NonAdminCannotChangeEnabled(t *testing.T) {
 	}
 }
 
+func TestV4UsersUpdate_LDAPSessionIsNotTheLocalUser(t *testing.T) {
+	h, auth, _ := newTestUsersHandler(t)
+	admin, err := h.userService.GetUserByUsername(context.Background(), "admin")
+	if err != nil || admin == nil {
+		t.Fatalf("admin: err=%v user=%v", err, admin)
+	}
+	e := echo.New()
+	body := `{"password":"taken-over"}`
+	req := httptest.NewRequest(http.MethodPatch, "/api/v4/users/"+strconv.FormatInt(admin.ID, 10), strings.NewReader(body))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	rec := httptest.NewRecorder()
+	c := e.NewContext(req, rec)
+	c.SetParamNames("userId")
+	c.SetParamValues(strconv.FormatInt(admin.ID, 10))
+	setLDAPJWT(t, c, auth, "Admin")
+
+	if err := h.V4UsersUpdate(c); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status: got %d want 403 body=%s", rec.Code, rec.Body.String())
+	}
+	if _, err := h.userService.Authenticate(context.Background(), "admin", "testpass"); err != nil {
+		t.Fatalf("local admin password should still work: %v", err)
+	}
+}
+
 func TestV4UsersUpdate_NonAdminCanUpdateOwnEmail(t *testing.T) {
 	h, auth, userID := newTestUsersHandler(t)
 	e := echo.New()

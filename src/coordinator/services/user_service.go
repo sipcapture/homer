@@ -34,7 +34,22 @@ type User struct {
 	// the row has never been linked to an identity provider.
 	OAuthIssuer  string `json:"oauth_issuer,omitempty"`
 	OAuthSubject string `json:"oauth_subject,omitempty"`
+
+	// AuthSource and ExternalID are set by the authenticator that accepted
+	// this login. They are not columns in the users table.
+	// AuthSource is AuthSourceInternal or AuthSourceLDAP.
+	// ExternalID is the LDAP DN when AuthSource is LDAP.
+	AuthSource string `json:"-"`
+	ExternalID string `json:"-"`
 }
+
+// Authentication sources recorded on a session. Empty means a local account
+// (tokens issued before auth_source existed, or an internal login).
+const (
+	AuthSourceInternal = "internal"
+	AuthSourceLDAP     = "ldap"
+	AuthSourceOAuth    = "oauth"
+)
 
 const userSelectColumns = `id, username, password_hash, email, full_name, is_admin, is_active, created_at, updated_at, oauth_issuer, oauth_subject`
 
@@ -79,6 +94,8 @@ func (s *UserService) Authenticate(ctx context.Context, username, password strin
 	if !user.IsActive {
 		return nil, fmt.Errorf("user is disabled")
 	}
+	user.AuthSource = AuthSourceInternal
+	user.ExternalID = ""
 	return user, nil
 }
 

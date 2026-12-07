@@ -39,7 +39,7 @@ type AuthHandler struct {
 	// trustedOrigins holds normalized coordinator.jwt.cookie_trusted_origins.
 	trustedOrigins map[string]struct{}
 	userService    *services.UserService
-	ldapAuth       *services.LDAPAuthService
+	ldapAuth       ldapDirectory
 	sessionStore   *SessionStore
 	oneTimeStore   *OneTimeTokenStore
 	oauthLink      *OAuthLinkStore
@@ -126,7 +126,7 @@ func NewAuthHandlerWithUserService(
 		cookieSameSite:       cookieSameSite,
 		cookieSecure:         jwtCookie.CookieSecure,
 		userService:          userService,
-		ldapAuth:             ldapAuth,
+		ldapAuth:             ldapDirectoryOrNil(ldapAuth),
 		sessionStore:         NewSessionStore(),
 		oneTimeStore:         NewOneTimeTokenStore(),
 		oauthLink:            NewOAuthLinkStore(),
@@ -225,7 +225,19 @@ type JWTClaims struct {
 	Username           string `json:"username"`
 	Admin              bool   `json:"admin"`
 	MustChangePassword bool   `json:"must_change_password,omitempty"`
+	// AuthSource is the backend that issued the session: "ldap", "oauth", or
+	// empty for a local account. An LDAP session is never the local user of
+	// the same name (GHSA-r54q-j824-m947).
+	AuthSource string `json:"auth_source,omitempty"`
+	// ExternalID is an immutable directory identifier. For LDAP it is the user DN.
+	ExternalID string `json:"external_id,omitempty"`
 	jwt.RegisteredClaims
+}
+
+// ldapDirectory is the LDAP login backend. A nil value means LDAP is off.
+type ldapDirectory interface {
+	Enabled() bool
+	Authenticate(ctx context.Context, username, password string) (*services.User, error)
 }
 
 // Login handles POST /api/v3/auth and /api/v3/auth/login
@@ -261,8 +273,9 @@ func (h *AuthHandler) Login(c echo.Context) error {
 		})
 	}
 
-	// Generate JWT token
-	token, _, err := h.generateToken(user.Username, user.IsAdmin, passwordhash.IsDisallowedDefaultHash(user.PasswordHash))
+	// Generate JWT token. The source is the backend that succeeded, including
+	// fallback, not the type the client asked for.
+	token, _, err := h.generateSessionToken(user.Username, user.IsAdmin, passwordhash.IsDisallowedDefaultHash(user.PasswordHash), user.AuthSource, user.ExternalID)
 	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]interface{}{
 			"error": "Failed to generate token",
@@ -385,13 +398,37 @@ func (h *AuthHandler) JWTMiddleware() echo.MiddlewareFunc {
 	}
 }
 
-// generateToken generates a JWT token and returns token + sessionId
+// ldapDirectoryOrNil keeps a nil *LDAPAuthService as a nil interface.
+// A typed nil would make Enabled() panic and would not compare equal to nil.
+func ldapDirectoryOrNil(svc *services.LDAPAuthService) ldapDirectory {
+	if svc == nil {
+		return nil
+	}
+	return svc
+}
+
+// generateToken generates a local-account JWT and returns token + sessionId.
 func (h *AuthHandler) generateToken(username string, admin bool, mustChangePassword bool) (string, string, error) {
+	return h.generateSessionToken(username, admin, mustChangePassword, "", "")
+}
+
+// generateSessionToken generates a JWT for the backend that authenticated the user.
+// authSource "internal" is stored as empty so older local tokens and new ones match.
+// externalID is recorded only for LDAP (the directory DN).
+func (h *AuthHandler) generateSessionToken(username string, admin bool, mustChangePassword bool, authSource, externalID string) (string, string, error) {
 	sessionID := newSessionID()
+	if authSource == services.AuthSourceInternal {
+		authSource = ""
+	}
+	if authSource != services.AuthSourceLDAP {
+		externalID = ""
+	}
 	claims := &JWTClaims{
 		Username:           username,
 		Admin:              admin,
 		MustChangePassword: mustChangePassword,
+		AuthSource:         authSource,
+		ExternalID:         externalID,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ID:        sessionID,
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Duration(h.expireHours) * time.Hour)),

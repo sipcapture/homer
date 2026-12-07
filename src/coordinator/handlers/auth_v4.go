@@ -16,6 +16,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo/v4"
+	"github.com/sipcapture/homer-core/src/coordinator/services"
 	"github.com/sipcapture/homer-core/src/passwordhash"
 )
 
@@ -117,7 +118,7 @@ func (h *AuthHandler) V4CreateSession(c echo.Context) error {
 	}
 
 	mustChange := passwordhash.IsDisallowedDefaultHash(user.PasswordHash)
-	token, _, err := h.generateToken(user.Username, user.IsAdmin, mustChange)
+	token, _, err := h.generateSessionToken(user.Username, user.IsAdmin, mustChange, user.AuthSource, user.ExternalID)
 	if err != nil {
 		return writeError(c, http.StatusInternalServerError, "Server Error", "Failed to generate token")
 	}
@@ -261,7 +262,7 @@ func (h *AuthHandler) V4OAuth2TokenExchange(c echo.Context) error {
 }
 
 func (h *AuthHandler) writeOAuthLogin(c echo.Context, username string, isAdmin bool) error {
-	jwtToken, _, err := h.generateToken(username, isAdmin, false)
+	jwtToken, _, err := h.generateSessionToken(username, isAdmin, false, services.AuthSourceOAuth, "")
 	if err != nil {
 		return writeError(c, http.StatusInternalServerError, "Server Error", "Failed to generate token")
 	}
@@ -304,6 +305,13 @@ func (h *AuthHandler) V4PatchMe(c echo.Context) error {
 	claims, err := h.jwtClaimsFromContext(c)
 	if err != nil {
 		return v4ContextError(c, err)
+	}
+	// An LDAP session is the directory account, not the local row of the same
+	// name. Reject before the lookup so a colliding username cannot reset that
+	// password (GHSA-r54q-j824-m947). Case and surrounding spaces still collide
+	// in GetUserByUsername, which is why this check cannot wait for the query.
+	if claims.AuthSource == services.AuthSourceLDAP {
+		return writeError(c, http.StatusForbidden, "Forbidden", "Profile updates are not available for external authentication accounts")
 	}
 
 	var req MePatchRequest
@@ -363,7 +371,7 @@ func (h *AuthHandler) V4PatchMe(c echo.Context) error {
 				return writeError(c, http.StatusServiceUnavailable, "Service Unavailable", "Failed to revoke session")
 			}
 		}
-		newToken, _, err := h.generateToken(claims.Username, claims.Admin, false)
+		newToken, _, err := h.generateSessionToken(claims.Username, claims.Admin, false, claims.AuthSource, claims.ExternalID)
 		if err != nil {
 			return writeError(c, http.StatusInternalServerError, "Server Error", "Failed to generate token")
 		}
@@ -425,6 +433,10 @@ func (h *AuthHandler) buildUserProfileV4(c echo.Context, claims *JWTClaims) User
 	}
 	if claims.Admin {
 		profile.Group = "admin"
+	}
+	if claims.AuthSource == services.AuthSourceLDAP {
+		profile.ExternalAuth = true
+		return profile
 	}
 
 	if h.userService != nil {

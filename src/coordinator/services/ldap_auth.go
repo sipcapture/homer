@@ -132,10 +132,12 @@ func (s *LDAPAuthService) Authenticate(ctx context.Context, username, password s
 		}
 
 		return &User{
-			ID:       0,
-			Username: username,
-			IsAdmin:  isAdmin,
-			IsActive: true,
+			ID:         0,
+			Username:   username,
+			IsAdmin:    isAdmin,
+			IsActive:   true,
+			AuthSource: AuthSourceLDAP,
+			ExternalID: userDN,
 		}, nil
 	}
 
@@ -147,10 +149,12 @@ func (s *LDAPAuthService) Authenticate(ctx context.Context, username, password s
 		return nil, fmt.Errorf("invalid credentials")
 	}
 	return &User{
-		ID:       0,
-		Username: username,
-		IsAdmin:  s.cfg.AdminMode,
-		IsActive: true,
+		ID:         0,
+		Username:   username,
+		IsAdmin:    s.cfg.AdminMode,
+		IsActive:   true,
+		AuthSource: AuthSourceLDAP,
+		ExternalID: userDN,
 	}, nil
 }
 

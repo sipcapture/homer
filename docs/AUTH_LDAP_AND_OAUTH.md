@@ -250,7 +250,10 @@ Content-Type: application/json
 
 ### Operational notes
 
-- LDAP users receive a JWT like local users; they are **not** automatically inserted into DuckDB `users` unless you add separate provisioning.
+- LDAP login is a directory session. The JWT records **`auth_source=ldap`** and the user DN in **`external_id`**. Homer does not look that session up in DuckDB `users` and does not copy a same-named local account's admin flag. A match is still a match when the names differ only by case or surrounding spaces.
+- **`PATCH /api/v4/me`** and self-service **`PATCH /api/v4/users/{id}`** return **403** for an LDAP session. The local password is left unchanged. Admin scope comes only from the directory group rules (`admin_group` / `admin_mode`).
+- Sessions issued before this change have no `auth_source`. They keep the previous behavior until they expire (`coordinator.jwt.expire_hours`).
+- LDAP users are **not** inserted into DuckDB `users`.
 - If `enable` is true but `host` is empty, the coordinator logs a warning and LDAP stays **disabled**.
 
 ---

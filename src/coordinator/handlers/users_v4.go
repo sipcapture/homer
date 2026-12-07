@@ -423,6 +423,11 @@ func isSelf(c echo.Context, userService *services.UserService, userID int64) boo
 	if !ok {
 		return false
 	}
+	// A directory session is not the local account, even when the names match
+	// after case folding (GHSA-r54q-j824-m947).
+	if claims.AuthSource == services.AuthSourceLDAP {
+		return false
+	}
 
 	dbUser, err := userService.GetUserByID(c.Request().Context(), userID)
 	if err != nil || dbUser == nil {

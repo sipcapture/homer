@@ -401,6 +401,195 @@ func TestV4PatchMe_MustChangeRequiresPassword(t *testing.T) {
 	}
 }
 
+type ldapDirectoryFake struct {
+	user *services.User
+	err  error
+}
+
+func (f ldapDirectoryFake) Enabled() bool { return true }
+
+func (f ldapDirectoryFake) Authenticate(context.Context, string, string) (*services.User, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.user, nil
+}
+
+func setLDAPJWT(t *testing.T, c echo.Context, h *AuthHandler, username string) {
+	t.Helper()
+	tokenStr, _, err := h.generateSessionToken(username, false, false, services.AuthSourceLDAP, "uid=admin,ou=people,dc=example,dc=com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := jwt.ParseWithClaims(tokenStr, &JWTClaims{}, func(token *jwt.Token) (interface{}, error) {
+		return []byte(h.jwtSecret), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Set("user", token)
+}
+
+func TestV4PatchMe_LDAPSessionDoesNotChangeLocalPassword(t *testing.T) {
+	for _, username := range []string{"admin", "Admin", " admin "} {
+		t.Run(username, func(t *testing.T) {
+			h, userSvc := newTestAuthHandlerWithUsers(t)
+			e := echo.New()
+			req := httptest.NewRequest(http.MethodPatch, "/api/v4/me", strings.NewReader(`{"password":"taken-over"}`))
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			c := e.NewContext(req, rec)
+			setLDAPJWT(t, c, h, username)
+
+			if err := h.V4PatchMe(c); err != nil {
+				t.Fatal(err)
+			}
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("status: got %d want 403 body=%s", rec.Code, rec.Body.String())
+			}
+			if _, err := userSvc.Authenticate(context.Background(), "admin", "taken-over"); err == nil {
+				t.Fatal("local admin password was changed by the LDAP session")
+			}
+			if _, err := userSvc.Authenticate(context.Background(), "admin", "testpass"); err != nil {
+				t.Fatalf("local admin password should still work: %v", err)
+			}
+		})
+	}
+}
+
+func TestV4PatchMe_LDAPWithoutLocalRowIsForbidden(t *testing.T) {
+	h, _ := newTestAuthHandlerWithUsers(t)
+	e := echo.New()
+	req := httptest.NewRequest(http.MethodPatch, "/api/v4/me", strings.NewReader(`{"password":"x"}`))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	rec := httptest.NewRecorder()
+	c := e.NewContext(req, rec)
+	setLDAPJWT(t, c, h, "nobody")
+
+	if err := h.V4PatchMe(c); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status: got %d want 403 body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestV4GetMe_LDAPDoesNotExposeLocalProfile(t *testing.T) {
+	h, _ := newTestAuthHandlerWithUsers(t)
+	e := echo.New()
+	req := httptest.NewRequest(http.MethodGet, "/api/v4/me", nil)
+	rec := httptest.NewRecorder()
+	c := e.NewContext(req, rec)
+	setLDAPJWT(t, c, h, "admin")
+
+	if err := h.V4GetMe(c); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status: got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp UserProfileResponseV4
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Data.Email != "" || resp.Data.GUID != "" {
+		t.Fatalf("local profile leaked: email=%q guid=%q", resp.Data.Email, resp.Data.GUID)
+	}
+	if !resp.Data.ExternalAuth {
+		t.Fatal("external_auth: want true")
+	}
+	if resp.Data.Admin {
+		t.Fatal("admin flag must come from the directory session, not the local row")
+	}
+}
+
+func TestV4CreateSession_LDAPStampsDirectoryIdentity(t *testing.T) {
+	h, userSvc := newTestAuthHandlerWithUsers(t)
+	h.ldapAuth = ldapDirectoryFake{user: &services.User{
+		Username:   "Admin",
+		IsAdmin:    false,
+		IsActive:   true,
+		AuthSource: services.AuthSourceLDAP,
+		ExternalID: "uid=admin,ou=people,dc=example,dc=com",
+	}}
+	e := echo.New()
+	req := httptest.NewRequest(http.MethodPost, "/api/v4/auth/sessions", strings.NewReader(`{"username":"Admin","password":"directory-secret","type":"ldap"}`))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	rec := httptest.NewRecorder()
+	c := e.NewContext(req, rec)
+
+	if err := h.V4CreateSession(c); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status: got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp LoginResponseV4
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Data.User.Admin || resp.Data.Scope != "user" {
+		t.Fatalf("scope: admin=%v scope=%s", resp.Data.User.Admin, resp.Data.Scope)
+	}
+	tok, err := jwt.ParseWithClaims(resp.Data.Token, &JWTClaims{}, func(token *jwt.Token) (interface{}, error) {
+		return []byte(h.jwtSecret), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := tok.Claims.(*JWTClaims)
+	if claims.AuthSource != services.AuthSourceLDAP {
+		t.Fatalf("auth_source: got %q", claims.AuthSource)
+	}
+	if claims.ExternalID != "uid=admin,ou=people,dc=example,dc=com" {
+		t.Fatalf("external_id: got %q", claims.ExternalID)
+	}
+	if claims.Admin {
+		t.Fatal("JWT admin flag copied from the local account")
+	}
+	if _, err := userSvc.Authenticate(context.Background(), "admin", "testpass"); err != nil {
+		t.Fatalf("local password changed: %v", err)
+	}
+}
+
+func TestV4CreateSession_FallbackUsesBackendThatSucceeded(t *testing.T) {
+	h, _ := newTestAuthHandlerWithUsers(t)
+	h.fallbackAuthType = "ldap"
+	h.ldapAuth = ldapDirectoryFake{user: &services.User{
+		Username:   "admin",
+		IsAdmin:    false,
+		IsActive:   true,
+		AuthSource: services.AuthSourceLDAP,
+		ExternalID: "uid=admin,ou=people,dc=example,dc=com",
+	}}
+	e := echo.New()
+	req := httptest.NewRequest(http.MethodPost, "/api/v4/auth/sessions", strings.NewReader(`{"username":"admin","password":"not-the-local-password","type":"internal"}`))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	rec := httptest.NewRecorder()
+	c := e.NewContext(req, rec)
+
+	if err := h.V4CreateSession(c); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status: got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var resp LoginResponseV4
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := jwt.ParseWithClaims(resp.Data.Token, &JWTClaims{}, func(token *jwt.Token) (interface{}, error) {
+		return []byte(h.jwtSecret), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := tok.Claims.(*JWTClaims)
+	if claims.AuthSource != services.AuthSourceLDAP || claims.Admin {
+		t.Fatalf("fallback labeled the directory session as local: source=%q admin=%v", claims.AuthSource, claims.Admin)
+	}
+}
+
 func TestV4PatchMe_RejectsSipcapturePassword(t *testing.T) {
 	h, _ := newTestAuthHandlerWithUsers(t)
 	e := echo.New()
