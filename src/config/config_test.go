@@ -26,6 +26,41 @@ func writeTmpConfig(t *testing.T, body string) string {
 	return path
 }
 
+func TestLoad_MCPLLMDefaultModel(t *testing.T) {
+	path := writeTmpConfig(t, `{ "mcp": { "llm": { "enable": true } } }`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.MCP.LLM.Model != DefaultMCPLLMModel {
+		t.Fatalf("omitted model: got %q, want %q", cfg.MCP.LLM.Model, DefaultMCPLLMModel)
+	}
+	if cfg.MCP.LLM.Temperature != 0.1 {
+		t.Fatalf("temperature: got %v", cfg.MCP.LLM.Temperature)
+	}
+	if cfg.MCP.LLM.MaxTokens != 400 {
+		t.Fatalf("max_tokens: got %d", cfg.MCP.LLM.MaxTokens)
+	}
+
+	path = writeTmpConfig(t, `{ "mcp": { "llm": { "model": "" } } }`)
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load empty model failed: %v", err)
+	}
+	if cfg.MCP.LLM.Model != DefaultMCPLLMModel {
+		t.Fatalf("empty model: got %q, want %q", cfg.MCP.LLM.Model, DefaultMCPLLMModel)
+	}
+
+	path = writeTmpConfig(t, `{ "mcp": { "llm": { "model": "llama3.1" } } }`)
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load override failed: %v", err)
+	}
+	if cfg.MCP.LLM.Model != "llama3.1" {
+		t.Fatalf("explicit model: got %q", cfg.MCP.LLM.Model)
+	}
+}
+
 // TestLoad_LokiPartialEnableKeepsTagDefaults pins the regression that
 // motivated the v5.0.62-equivalent fix here: an operator turning Loki on
 // with `{"loki": {"enable": true}}` must still get the URL/Bulk/Timer/

@@ -28,7 +28,7 @@ Add the `mcp` section to your `homer-core.json`:
       "provider": "openai",
       "base_url": "https://api.openai.com/v1",
       "api_key": "",
-      "model": "gpt-4o-mini",
+      "model": "gpt-6-luna",
       "temperature": 0.1,
       "max_tokens": 400,
       "timeout_sec": 15
@@ -56,7 +56,7 @@ To enable LLM parsing:
 - set `mcp.llm.enable=true`
 - set `mcp.llm.base_url` to any OpenAI-compatible chat-completions endpoint
 - set `mcp.llm.api_key` only when the provider requires it (Ollama / vLLM / LM Studio do not)
-- override `model` to match the provider (`gpt-4o-mini`, `llama3.1`, `qwen2.5`, …)
+- override `model` to match the provider (`gpt-6-luna`, `llama3.1`, `qwen2.5`, …)
 
 The LLM client speaks the OpenAI Chat Completions JSON-mode protocol, so any
 OpenAI-compatible backend works:
@@ -141,7 +141,7 @@ selector in the AI tab.
     "parser": {
       "used": "llm",
       "requested": "auto",
-      "model": "gpt-4o-mini",
+      "model": "gpt-6-luna",
       "latency_ms": 412
     }
   }

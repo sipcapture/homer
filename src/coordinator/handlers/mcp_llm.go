@@ -88,7 +88,7 @@ func (h *SearchHandler) V4MCPLLMStatus(c echo.Context) error {
 	}
 	model := strings.TrimSpace(cfg.Model)
 	if model == "" {
-		model = "gpt-4o-mini"
+		model = config.DefaultMCPLLMModel
 	}
 
 	keyConfigured := strings.TrimSpace(cfg.APIKey) != ""

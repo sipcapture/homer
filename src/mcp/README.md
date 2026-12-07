@@ -37,7 +37,7 @@ Configure in `homer-core.json` under `mcp`:
       "provider": "openai",
       "base_url": "https://api.openai.com/v1",
       "api_key": "",
-      "model": "gpt-4o-mini",
+      "model": "gpt-6-luna",
       "temperature": 0.1,
       "max_tokens": 400,
       "timeout_sec": 15
@@ -57,7 +57,7 @@ When `llm.enable=false` (default) the module behaves exactly as the regex-only b
   "enable": true,
   "base_url": "https://api.openai.com/v1",
   "api_key": "sk-...",
-  "model": "gpt-4o-mini"
+  "model": "gpt-6-luna"
 }
 ```
 
@@ -92,7 +92,7 @@ The tool response always includes parser diagnostics under `meta`:
 {
   "meta": {
     "parser_used": "llm",
-    "llm_model": "gpt-4o-mini",
+    "llm_model": "gpt-6-luna",
     "llm_latency_ms": 412
   }
 }

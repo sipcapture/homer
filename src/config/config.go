@@ -588,13 +588,20 @@ type MCPConfig struct {
 	LLM               MCPLLMConfig `json:"llm" mapstructure:"llm"`
 }
 
+// DefaultMCPLLMModel is the Chat Completions model used when mcp.llm.model
+// is unset. gpt-4o-mini (snapshot gpt-4o-mini-2024-07-18) shuts down on
+// 2027-01-14; OpenAI's recommended replacement is gpt-6-luna.
+// The Model struct tag below must stay equal to this constant: go-defaults
+// reads the tag, and the other default sites use the constant.
+const DefaultMCPLLMModel = "gpt-6-luna"
+
 // MCPLLMConfig configures optional LLM-assisted NL parsing for MCP queries.
 type MCPLLMConfig struct {
 	Enable      bool    `json:"enable" mapstructure:"enable" default:"false"`
 	Provider    string  `json:"provider" mapstructure:"provider" default:"openai"` // currently openai/openai-compatible
 	BaseURL     string  `json:"base_url" mapstructure:"base_url" default:"https://api.openai.com/v1"`
 	APIKey      string  `json:"api_key" mapstructure:"api_key" default:""`
-	Model       string  `json:"model" mapstructure:"model" default:"gpt-4o-mini"`
+	Model       string  `json:"model" mapstructure:"model" default:"gpt-6-luna"`
 	Temperature float64 `json:"temperature" mapstructure:"temperature" default:"0.1"`
 	MaxTokens   int     `json:"max_tokens" mapstructure:"max_tokens" default:"400"`
 	TimeoutSec  int     `json:"timeout_sec" mapstructure:"timeout_sec" default:"15"`
@@ -1832,7 +1839,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("mcp.llm.enable", false)
 	v.SetDefault("mcp.llm.provider", "openai")
 	v.SetDefault("mcp.llm.base_url", "https://api.openai.com/v1")
-	v.SetDefault("mcp.llm.model", "gpt-4o-mini")
+	v.SetDefault("mcp.llm.model", DefaultMCPLLMModel)
 	v.SetDefault("mcp.llm.temperature", 0.1)
 	v.SetDefault("mcp.llm.max_tokens", 400)
 	v.SetDefault("mcp.llm.timeout_sec", 15)
@@ -2094,7 +2101,7 @@ func applyDefaults(cfg *Config) {
 		cfg.MCP.LLM.BaseURL = "https://api.openai.com/v1"
 	}
 	if cfg.MCP.LLM.Model == "" {
-		cfg.MCP.LLM.Model = "gpt-4o-mini"
+		cfg.MCP.LLM.Model = DefaultMCPLLMModel
 	}
 	if cfg.MCP.LLM.TimeoutSec <= 0 {
 		cfg.MCP.LLM.TimeoutSec = 15
@@ -2341,7 +2348,7 @@ func SaveExample(path string) error {
 				Provider:    "openai",
 				BaseURL:     "https://api.openai.com/v1",
 				APIKey:      "",
-				Model:       "gpt-4o-mini",
+				Model:       DefaultMCPLLMModel,
 				Temperature: 0.1,
 				MaxTokens:   400,
 				TimeoutSec:  15,

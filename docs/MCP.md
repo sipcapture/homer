@@ -176,7 +176,7 @@ Add an `mcp` section to `homer-core.json`:
       "provider": "openai",
       "base_url": "https://api.openai.com/v1",
       "api_key": "",
-      "model": "gpt-4o-mini",
+      "model": "gpt-6-luna",
       "temperature": 0.1,
       "max_tokens": 400,
       "timeout_sec": 15
@@ -206,7 +206,7 @@ Add an `mcp` section to `homer-core.json`:
 | `provider` | `openai` | Reserved for future native clients; today any non-empty value is treated as OpenAI-compatible |
 | `base_url` | `https://api.openai.com/v1` | OpenAI-compatible chat completions root |
 | `api_key` | `""` | Sent as `Authorization: Bearer <key>` only when non-empty (so Ollama works without it) |
-| `model` | `gpt-4o-mini` | Model name passed to the provider |
+| `model` | `gpt-6-luna` | Model name passed to the provider. `gpt-4o-mini` shuts down on 2027-01-14. For `gpt-6-luna` the client sends `max_completion_tokens` and `reasoning_effort: none`, so `temperature` still applies. Other models keep `max_tokens`. |
 | `temperature` | `0.1` | Lower = more deterministic JSON |
 | `max_tokens` | `400` | Cap on response length |
 | `timeout_sec` | `15` | HTTP timeout for LLM calls |
@@ -220,7 +220,7 @@ Add an `mcp` section to `homer-core.json`:
   "enable": true,
   "base_url": "https://api.openai.com/v1",
   "api_key": "sk-...",
-  "model": "gpt-4o-mini"
+  "model": "gpt-6-luna"
 }
 ```
 
@@ -340,7 +340,7 @@ Every tool returns a JSON envelope:
   "keys":               [ "..." ],
   "meta": {
     "parser_used":    "llm | regex_fallback | regex",
-    "llm_model":      "gpt-4o-mini",
+    "llm_model":      "gpt-6-luna",
     "llm_latency_ms": 412,
     "llm_error":      "(only when fallback occurred)"
   }
@@ -414,7 +414,7 @@ Beyond stdio, the Coordinator also exposes the MCP query path over HTTP for the 
     "parser": {
       "used":       "llm | regex_fallback | regex",
       "requested":  "auto | llm | regex",
-      "model":      "gpt-4o-mini",
+      "model":      "gpt-6-luna",
       "latency_ms": 412,
       "error":      "(only when fallback occurred)"
     }

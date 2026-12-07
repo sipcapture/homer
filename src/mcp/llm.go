@@ -58,11 +58,13 @@ type chatMessage struct {
 }
 
 type chatRequest struct {
-	Model          string         `json:"model"`
-	Messages       []chatMessage  `json:"messages"`
-	Temperature    float64        `json:"temperature"`
-	MaxTokens      int            `json:"max_tokens,omitempty"`
-	ResponseFormat map[string]any `json:"response_format,omitempty"`
+	Model               string         `json:"model"`
+	Messages            []chatMessage  `json:"messages"`
+	Temperature         *float64       `json:"temperature,omitempty"`
+	MaxTokens           int            `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int            `json:"max_completion_tokens,omitempty"`
+	ReasoningEffort     string         `json:"reasoning_effort,omitempty"`
+	ResponseFormat      map[string]any `json:"response_format,omitempty"`
 }
 
 type chatResponse struct {
@@ -158,16 +160,7 @@ func (c *LLMClient) ChatJSON(ctx context.Context, systemPrompt, userPrompt strin
 		return "", 0, fmt.Errorf("llm model is empty")
 	}
 
-	reqBody := chatRequest{
-		Model:       model,
-		Temperature: c.cfg.Temperature,
-		MaxTokens:   c.cfg.MaxTokens,
-		Messages: []chatMessage{
-			{Role: "system", Content: systemPrompt},
-			{Role: "user", Content: userPrompt},
-		},
-		ResponseFormat: map[string]any{"type": "json_object"},
-	}
+	reqBody := buildChatRequest(model, c.cfg.Temperature, c.cfg.MaxTokens, systemPrompt, userPrompt)
 
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
@@ -247,6 +240,44 @@ func (c *LLMClient) Parse(ctx context.Context, queryText string, nowMS int64) (*
 		Model:     model,
 		LatencyMS: latency,
 	}, nil
+}
+
+// buildChatRequest shapes a Chat Completions body.
+//
+// gpt-6-luna (and its dated snapshots) rejects max_tokens — the field is
+// max_completion_tokens — and rejects any temperature other than 1 while
+// reasoning effort is at its default. reasoning_effort "none" is the
+// migration OpenAI documents for GPT-4.x workloads: temperature stays
+// configurable, and the 400-token budget is not spent on medium reasoning.
+// Other models, including local OpenAI-compatible servers, keep max_tokens.
+func buildChatRequest(model string, temperature float64, maxTokens int, systemPrompt, userPrompt string) chatRequest {
+	temp := temperature
+	req := chatRequest{
+		Model: model,
+		Messages: []chatMessage{
+			{Role: "system", Content: systemPrompt},
+			{Role: "user", Content: userPrompt},
+		},
+		Temperature:    &temp,
+		ResponseFormat: map[string]any{"type": "json_object"},
+	}
+	if modelUsesLunaChatParams(model) {
+		req.MaxCompletionTokens = maxTokens
+		req.ReasoningEffort = "none"
+		return req
+	}
+	req.MaxTokens = maxTokens
+	return req
+}
+
+// modelUsesLunaChatParams reports whether model is gpt-6-luna, including a
+// provider prefix (openai/gpt-6-luna) or a dated snapshot (gpt-6-luna-YYYY-MM-DD).
+func modelUsesLunaChatParams(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.LastIndex(m, "/"); i >= 0 {
+		m = m[i+1:]
+	}
+	return m == "gpt-6-luna" || strings.HasPrefix(m, "gpt-6-luna-")
 }
 
 // extractJSONObject tolerates models that wrap their answer in markdown fences

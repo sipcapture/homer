@@ -85,6 +85,102 @@ func TestLLMClientParseSuccess(t *testing.T) {
 	}
 }
 
+func TestChatRequestKeepsMaxTokensForClassicModels(t *testing.T) {
+	body := captureChatRequest(t, config.MCPLLMConfig{
+		Enable:      true,
+		Model:       "gpt-4o-mini",
+		Temperature: 0.1,
+		MaxTokens:   400,
+		TimeoutSec:  5,
+	})
+	if _, ok := body["max_completion_tokens"]; ok {
+		t.Fatalf("classic model must not send max_completion_tokens: %#v", body)
+	}
+	if _, ok := body["reasoning_effort"]; ok {
+		t.Fatalf("classic model must not send reasoning_effort: %#v", body)
+	}
+	if body["max_tokens"] != float64(400) {
+		t.Fatalf("max_tokens: got %#v", body["max_tokens"])
+	}
+	if body["temperature"] != 0.1 {
+		t.Fatalf("temperature: got %#v", body["temperature"])
+	}
+}
+
+func TestChatRequestGPT6LunaUsesCompletionTokens(t *testing.T) {
+	for _, model := range []string{"gpt-6-luna", "openai/gpt-6-luna", "gpt-6-luna-2026-10-14"} {
+		t.Run(model, func(t *testing.T) {
+			body := captureChatRequest(t, config.MCPLLMConfig{
+				Enable:      true,
+				Model:       model,
+				Temperature: 0.1,
+				MaxTokens:   400,
+				TimeoutSec:  5,
+			})
+			if _, ok := body["max_tokens"]; ok {
+				t.Fatalf("gpt-6-luna must not send max_tokens: %#v", body)
+			}
+			if body["max_completion_tokens"] != float64(400) {
+				t.Fatalf("max_completion_tokens: got %#v", body["max_completion_tokens"])
+			}
+			if body["reasoning_effort"] != "none" {
+				t.Fatalf("reasoning_effort: got %#v", body["reasoning_effort"])
+			}
+			if body["temperature"] != 0.1 {
+				t.Fatalf("temperature: got %#v", body["temperature"])
+			}
+			if body["model"] != model {
+				t.Fatalf("model: got %#v", body["model"])
+			}
+		})
+	}
+}
+
+func TestModelUsesLunaChatParams(t *testing.T) {
+	cases := []struct {
+		model string
+		want  bool
+	}{
+		{"gpt-6-luna", true},
+		{"GPT-6-Luna", true},
+		{" openai/gpt-6-luna ", true},
+		{"gpt-6-luna-2026-10-14", true},
+		{"gpt-6-astra", false},
+		{"gpt-4o-mini", false},
+		{"llama3.1", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := modelUsesLunaChatParams(tc.model); got != tc.want {
+			t.Errorf("modelUsesLunaChatParams(%q) = %v, want %v", tc.model, got, tc.want)
+		}
+	}
+}
+
+func captureChatRequest(t *testing.T, cfg config.MCPLLMConfig) map[string]any {
+	t.Helper()
+	var body map[string]any
+	ts, stop := newTestLLMServer(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read body: %v", err)
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, chatJSON(`{"method":"INVITE"}`))
+	})
+	defer stop()
+
+	cfg.BaseURL = ts.URL
+	client := NewLLMClient(&cfg)
+	if _, err := client.Parse(context.Background(), "find INVITE", 1700000000000); err != nil {
+		t.Fatalf("Parse() error: %v", err)
+	}
+	return body
+}
+
 func TestLLMClientParseInvalidJSON(t *testing.T) {
 	ts, stop := newTestLLMServer(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
