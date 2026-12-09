@@ -798,6 +798,27 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/ServerError"
+  /mappings/reset:
+    post:
+      tags: [Mappings]
+      summary: Reset mappings to built-in defaults (admin)
+      description: >
+        Deletes every mapping_schema row and re-seeds the stock set.
+        POST is required so a browser session cookie is covered by the CSRF check.
+      operationId: mappingsReset
+      responses:
+        "200":
+          description: Reset
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/ServerError"
   /mappings/{mappingId}:
     get:
       tags: [Mappings]

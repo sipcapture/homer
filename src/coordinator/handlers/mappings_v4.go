@@ -144,6 +144,8 @@ func (h *MappingsHandler) V4MappingsCreate(c echo.Context) error {
 	return c.JSON(http.StatusCreated, resp)
 }
 
+// V4MappingsReset deletes every mapping_schema row and re-seeds the defaults.
+// The route is POST so the cookie CSRF check applies (GHSA-gvmg-56c5-x54w).
 func (h *MappingsHandler) V4MappingsReset(c echo.Context) error {
 	if _, err := getUsernameFromContext(c); err != nil {
 		return writeError(c, http.StatusUnauthorized, "Unauthorized", "Not authenticated")

@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useConfirm } from '@/components/ui/confirm-dialog'
 import { HardDrive, RotateCcw, Trash2 } from 'lucide-react'
-import { apiPost, apiGet } from '../api'
+import { apiPost } from '../api'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -154,7 +154,7 @@ export default function ResetPanel({
             </Button>
             <Button
               variant="destructive"
-              onClick={() => runReset('Mappings', () => apiGet('/mappings/reset'))}
+              onClick={() => runReset('Mappings', () => apiPost('/mappings/reset', {}))}
               disabled={loading === 'Mappings' || readOnly}
             >
               <RotateCcw className="mr-1.5 size-4" />

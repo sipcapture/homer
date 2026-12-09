@@ -447,7 +447,9 @@ func (c *Coordinator) setupRoutes() {
 		protectedV4.DELETE("/dashboards/:dashboardId", dashboardsHandler.V4DashboardsDelete)
 		protectedV4.GET("/mappings", mappingsHandler.V4MappingsList)
 		protectedV4.POST("/mappings", mappingsHandler.V4MappingsCreate)
-		protectedV4.GET("/mappings/reset", mappingsHandler.V4MappingsReset)
+		// POST so a session cookie cannot ride a cross-site navigation.
+		// GET skipped the CSRF check and wiped mapping_schema (GHSA-gvmg-56c5-x54w).
+		protectedV4.POST("/mappings/reset", mappingsHandler.V4MappingsReset)
 		protectedV4.GET("/mappings/fields", mappingsHandler.V4MappingsFields)
 		protectedV4.GET("/mappings/widget-fields", mappingsHandler.V4MappingsWidgetFields)
 		protectedV4.GET("/mappings/merged", mappingsHandler.V4MappingsMerged)
