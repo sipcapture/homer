@@ -137,6 +137,16 @@ jobs:
         working-directory: src
         run: go test -race ./storage/ducklake ./node -run 'Sandbox' -count=1 -v -timeout=5m
 
+      # Parsers and checks that read what a network peer or a logged-in user
+      # sends. The selection above does not run their tests.
+      - name: Run security regressions
+        working-directory: src
+        run: >-
+          go test -race -count=1 -timeout=10m
+          ./coordinator/sqlvalidator ./fsqlauth ./passwordhash
+          ./decoder ./isup ./lineprotoreceiver ./siprecreceiver/... ./vqrtcpreceiver
+          ./stream/... ./server
+
       - name: Run config load error test
         working-directory: src
         run: go test -race -count=1 -timeout 2m -run '^TestServerExitsOnConfigLoadError$' .
