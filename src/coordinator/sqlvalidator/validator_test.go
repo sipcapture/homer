@@ -45,7 +45,7 @@ func TestValidateRawSQL(t *testing.T) {
 		},
 		{
 			name: "PRAGMA statement",
-			sql:  "PRAGMA database_list",
+			sql:  "PRAGMA show_databases",
 		},
 		{
 			name: "PRAGMA show tables",

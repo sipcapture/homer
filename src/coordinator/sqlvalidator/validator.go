@@ -300,7 +300,74 @@ var blockedFunctions = map[string]bool{
 	"QUERY":                       true,
 	"QUERY_TABLE":                 true,
 	"JSON_EXECUTE_SERIALIZED_SQL": true,
+	// Table functions that change the engine instead of reading from it.
+	// `SELECT * FROM f()` runs them like `CALL f()` does.
+	"CHECKPOINT":           true,
+	"FORCE_CHECKPOINT":     true,
+	"ENABLE_LOGGING":       true,
+	"DISABLE_LOGGING":      true,
+	"TRUNCATE_DUCKDB_LOGS": true,
+	"ENABLE_PROFILING":     true,
+	"DISABLE_PROFILING":    true,
+	"ENABLE_PEG_PARSER":    true,
+	"DISABLE_PEG_PARSER":   true,
+	"LOAD_AWS_CREDENTIALS": true,
+	"PG_CLEAR_CACHE":       true,
+	"WHICH_SECRET":         true,
+	"WRITE_LOG":            true,
+	"SLEEP_MS":             true,
+	// Settings and attached databases carry credentials: the node sets the
+	// S3 keys with SET s3_secret_access_key, and the path of a lake with a
+	// PostgreSQL catalog is its DSN, password included.
+	"CURRENT_SETTING":  true,
+	"DUCKDB_SETTINGS":  true,
+	"DUCKDB_DATABASES": true,
 }
+
+// blockedRelations are views over the functions above.
+var blockedRelations = map[string]bool{
+	"PG_SETTINGS": true,
+}
+
+// ducklakeReadOnly are the DuckLake functions that only report something.
+// Every other ducklake_* function is refused: the rest of them rewrite the
+// lake (expire snapshots, delete files, merge files, change options, register
+// data files), and a function added by a later DuckLake release is refused
+// until it is listed here.
+var ducklakeReadOnly = map[string]bool{
+	"DUCKLAKE_CURRENT_SNAPSHOT":        true,
+	"DUCKLAKE_LAST_COMMITTED_SNAPSHOT": true,
+	"DUCKLAKE_LIST_FILES":              true,
+	"DUCKLAKE_OPTIONS":                 true,
+	"DUCKLAKE_SETTINGS":                true,
+	"DUCKLAKE_SNAPSHOTS":               true,
+	"DUCKLAKE_TABLE_CHANGES":           true,
+	"DUCKLAKE_TABLE_DELETIONS":         true,
+	"DUCKLAKE_TABLE_INFO":              true,
+	"DUCKLAKE_TABLE_INSERTIONS":        true,
+}
+
+// ducklakeMethods are the same functions in their catalog form:
+// `homer_lake.expire_snapshots()` runs ducklake_expire_snapshots('homer_lake').
+// The catalog form has no ducklake_ prefix, so the names are listed.
+var ducklakeMethods = map[string]bool{
+	"ADD_DATA_FILES":        true,
+	"CLEANUP_OLD_FILES":     true,
+	"COMMIT":                true,
+	"DELETE_ORPHANED_FILES": true,
+	"EXPIRE_SNAPSHOTS":      true,
+	"FLUSH_INLINED_DATA":    true,
+	"MERGE_ADJACENT_FILES":  true,
+	"REWRITE_DATA_FILES":    true,
+	"SCAN":                  true,
+	"SET_COMMIT_MESSAGE":    true,
+	"SET_OPTION":            true,
+}
+
+// ducklakeMetadataPrefix is the name DuckLake gives the catalog database of an
+// attached lake (__ducklake_metadata_<lake>). With a PostgreSQL catalog it is
+// the whole PostgreSQL database, not only the DuckLake tables.
+const ducklakeMetadataPrefix = "__DUCKLAKE_METADATA_"
 
 // isBlockedRoutine reports a DuckDB routine that can read or write files,
 // open a network or external-database scan, or disclose host secrets.
@@ -308,8 +375,11 @@ var blockedFunctions = map[string]bool{
 // next unlisted scanner does not reopen file access (GHSA-c5mq-r27x-v29v).
 // Call sites still require '(', so a column that only shares the name is allowed.
 func isBlockedRoutine(upper string) bool {
-	if blockedFunctions[upper] {
+	if blockedFunctions[upper] || ducklakeMethods[upper] {
 		return true
+	}
+	if strings.HasPrefix(upper, "DUCKLAKE_") {
+		return !ducklakeReadOnly[upper]
 	}
 	switch {
 	case strings.HasPrefix(upper, "READ_"),
@@ -318,10 +388,22 @@ func isBlockedRoutine(upper string) bool {
 		strings.HasPrefix(upper, "HTTP_"),
 		strings.HasPrefix(upper, "ICEBERG_"),
 		strings.HasPrefix(upper, "DELTA_"),
-		strings.HasPrefix(upper, "ST_READ"):
+		strings.HasPrefix(upper, "ST_READ"),
+		// arrow_scan and arrow_scan_dumb take memory addresses.
+		strings.HasPrefix(upper, "ARROW_SCAN"),
+		// Functions of the database scanners. postgres_execute and
+		// sqlite_query run a SQL string in the attached database, and the
+		// DuckLake catalog is one (GHSA-c5mq-r27x-v29v listed two of them).
+		strings.HasPrefix(upper, "POSTGRES_"),
+		strings.HasPrefix(upper, "MYSQL_"),
+		strings.HasPrefix(upper, "SQLITE_"):
 		return true
 	}
-	return strings.HasSuffix(upper, "_SCAN") || strings.HasSuffix(upper, "_ATTACH")
+	if upper == "CURRENT_QUERY" {
+		return false
+	}
+	return strings.HasSuffix(upper, "_SCAN") || strings.HasSuffix(upper, "_ATTACH") ||
+		strings.HasSuffix(upper, "_EXECUTE") || strings.HasSuffix(upper, "_QUERY")
 }
 
 // allowedStatementStarts are the only statement types allowed in raw SQL.
@@ -358,7 +440,9 @@ func ValidateRawSQL(sql string) error {
 }
 
 // readOnlyPragmas are the PRAGMA statements raw SQL may run. Each one only
-// reports catalog or build information.
+// reports catalog or build information. database_list is not one of them: its
+// file column is the DSN of a PostgreSQL catalog, password included
+// (SHOW DATABASES and PRAGMA show_databases list the names).
 //
 // Every other PRAGMA is a setting. `PRAGMA memory_limit='64MB'` and
 // `PRAGMA threads=1` change the whole DuckDB instance until the node restarts.
@@ -368,7 +452,6 @@ func ValidateRawSQL(sql string) error {
 // query on the connection fails.
 var readOnlyPragmas = map[string]bool{
 	"COLLATIONS":           true,
-	"DATABASE_LIST":        true,
 	"DATABASE_SIZE":        true,
 	"FUNCTIONS":            true,
 	"METADATA_INFO":        true,
@@ -391,7 +474,7 @@ func requireReadOnlyPragma(tokens []token) error {
 		if len(tokens) > 1 {
 			name = tokens[1].value
 		}
-		return fmt.Errorf("PRAGMA %q is not allowed (only read-only PRAGMA statements such as database_list, show_tables and table_info)", name)
+		return fmt.Errorf("PRAGMA %q is not allowed (only read-only PRAGMA statements such as show_databases, show_tables and table_info)", name)
 	}
 	rest := tokens[2:]
 	if len(rest) == 0 {
@@ -548,9 +631,15 @@ func rejectSQLHazards(tokens []token, skipDML map[string]bool) error {
 		if tok.kind != tkIdent {
 			continue
 		}
+		if strings.HasPrefix(tok.upper, ducklakeMetadataPrefix) {
+			return fmt.Errorf("the DuckLake catalog database %q is not allowed", tok.value)
+		}
+		if blockedRelations[tok.upper] {
+			return fmt.Errorf("%q is not allowed (engine settings hold credentials)", tok.value)
+		}
 		if isBlockedRoutine(tok.upper) {
 			if i+1 < len(tokens) && tokens[i+1].kind == tkLParen {
-				return fmt.Errorf("blocked function %q (filesystem/network access is not allowed)", tok.value)
+				return fmt.Errorf("blocked function %q (file, network, external database and maintenance functions are not allowed)", tok.value)
 			}
 		}
 	}
@@ -622,6 +711,10 @@ func rejectFilePathRelations(tokens []token) error {
 				relationList[depth] = true
 				continue
 			}
+			if startsRelationStatement(tokens, i) {
+				expecting[depth] = true
+				continue
+			}
 			if isRelationNoise(upper) {
 				continue
 			}
@@ -651,6 +744,9 @@ func rejectFilePathRelations(tokens []token) error {
 				tokens[i+2].kind == tkString {
 				return fmt.Errorf("file path table references are not allowed")
 			}
+			if isFilePathName(tokens, i) {
+				return fmt.Errorf("file path table references are not allowed")
+			}
 			if !startsSubquery(upper) {
 				relationList[depth] = true
 			}
@@ -658,6 +754,78 @@ func rejectFilePathRelations(tokens []token) error {
 		}
 	}
 	return nil
+}
+
+// startsRelationStatement reports a keyword that, like FROM, is followed by a
+// relation: DESCRIBE, SHOW, SUMMARIZE, TABLE, PIVOT and UNPIVOT read
+// `'file.csv'` the way FROM does. Only the statement position counts (the
+// start of the query or of a parenthesis, or after another such keyword), so a
+// column that shares the name is left alone.
+func startsRelationStatement(tokens []token, i int) bool {
+	tok := tokens[i]
+	if isQuotedIdent(tok) {
+		return false
+	}
+	switch tok.upper {
+	case "DESCRIBE", "SHOW", "SUMMARIZE", "TABLE", "PIVOT", "UNPIVOT", "PIVOT_WIDER", "PIVOT_LONGER":
+	default:
+		return false
+	}
+	if i == 0 {
+		return true
+	}
+	prev := tokens[i-1]
+	switch prev.kind {
+	case tkLParen, tkRParen:
+		return true
+	case tkIdent:
+		if isQuotedIdent(prev) {
+			return false
+		}
+		switch prev.upper {
+		case "DESCRIBE", "SHOW", "SUMMARIZE", "EXPLAIN", "ANALYZE",
+			"UNION", "EXCEPT", "INTERSECT", "ALL", "DISTINCT", "NAME":
+			return true
+		}
+	}
+	return false
+}
+
+func isQuotedIdent(tok token) bool {
+	return tok.kind == tkIdent && strings.HasPrefix(tok.value, "\"")
+}
+
+// fileNameExtensions are the endings DuckDB opens as a file when a table of
+// that name does not exist. `FROM secret.csv` is schema "secret", table "csv"
+// to the parser and the file ./secret.csv to the binder.
+var fileNameExtensions = map[string]bool{
+	"CSV": true, "TSV": true, "PARQUET": true, "JSON": true, "JSONL": true,
+	"NDJSON": true, "GEOJSON": true, "GZ": true, "ZST": true, "XLSX": true,
+	"DB": true, "DDB": true, "DUCKDB": true, "SQLITE": true, "SQLITE3": true,
+	"AVRO": true, "ARROW": true, "ARROWS": true, "IPC": true,
+}
+
+// isFilePathName reports a table name at tokens[i] that DuckDB would open as a
+// file. A replacement scan joins the parts of the name with dots, so
+// "/etc/homer/homer".json and secret.csv are paths as much as
+// "/etc/homer/homer.json" is.
+func isFilePathName(tokens []token, i int) bool {
+	parts := []token{tokens[i]}
+	for j := i + 1; j+1 < len(tokens) && tokens[j].kind == tkDot && tokens[j+1].kind == tkIdent; j += 2 {
+		parts = append(parts, tokens[j+1])
+	}
+	if end := i + 2*len(parts) - 1; end < len(tokens) && tokens[end].kind == tkLParen {
+		return false // a function call; isBlockedRoutine decides
+	}
+	for _, part := range parts {
+		if !isQuotedIdent(part) {
+			continue
+		}
+		if strings.ContainsAny(part.upper, "/\\.:*?[]{}~") {
+			return true
+		}
+	}
+	return len(parts) > 1 && fileNameExtensions[parts[len(parts)-1].upper]
 }
 
 func isRelationNoise(upper string) bool {
@@ -811,11 +979,20 @@ func ValidateExpression(expr string, exprType ExprType) error {
 		if tok.kind != tkIdent {
 			continue
 		}
+		if strings.HasPrefix(tok.upper, ducklakeMetadataPrefix) || blockedRelations[tok.upper] {
+			return fmt.Errorf("%q is not allowed in %s expression", tok.value, exprTypeName(exprType))
+		}
 		if isBlockedRoutine(tok.upper) {
 			if i+1 < len(tokens) && tokens[i+1].kind == tkLParen {
 				return fmt.Errorf("blocked function %q in %s expression", tok.value, exprTypeName(exprType))
 			}
 		}
+	}
+
+	// DuckDB reads `(FROM t)` as a subquery, so the SELECT check above does
+	// not keep relations out of an expression.
+	if err := rejectFilePathRelations(tokens); err != nil {
+		return fmt.Errorf("%v in %s expression", err, exprTypeName(exprType))
 	}
 
 	// 5. Balanced parentheses

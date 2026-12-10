@@ -1981,7 +1981,7 @@ paths:
         Executes a read-only SQL query for Grafana-style statistics panels.
         Each `rawquery` in the request body is validated before execution (same
         rules as `POST /api/v4/query`): allowed statement types include SELECT,
-        WITH, SHOW, DESCRIBE, EXPLAIN, and read-only PRAGMA (database_list,
+        WITH, SHOW, DESCRIBE, EXPLAIN, and read-only PRAGMA (show_databases,
         show_tables, table_info, ...); semicolons, DML/DDL and PRAGMA that
         changes a setting are rejected.
       operationId: statisticsQuery
