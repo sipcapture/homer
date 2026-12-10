@@ -109,6 +109,16 @@ validated the same way — short-lived, same secret, same claims. Prefer the
 The coordinator's request log masks `access_token` (and other credential
 parameters) as `REDACTED`.
 
+A handshake authenticated by the session cookie must carry an `Origin` equal
+to the coordinator's own origin or listed in
+`coordinator.jwt.cookie_trusted_origins`; any other origin gets **403
+`CSRF validation failed`**. Without this check a page on another port or
+subdomain of the Homer host could open the stream with the user's cookie and
+read every frame. Handshakes that use `Authorization`, `Auth-Token` or
+`?access_token=` and no cookie are accepted from any origin. See
+[UI_COORDINATOR_AUTH_AND_TOKENS.md](./UI_COORDINATOR_AUTH_AND_TOKENS.md#reverse-proxy-that-rewrites-host)
+when a reverse proxy rewrites `Host`.
+
 The node's own `/stream` endpoint uses the same Bearer token as `/query`
 (`node.flight_server.auth_token`, sent by the coordinator from
 `coordinator.nodes[].token`). It also refuses any handshake that carries a

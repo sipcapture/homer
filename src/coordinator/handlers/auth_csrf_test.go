@@ -129,6 +129,109 @@ func TestValidateCSRFForCookieAuth(t *testing.T) {
 	}
 }
 
+func TestIsWebSocketUpgrade(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		upgrade []string
+		want    bool
+	}{
+		{name: "no header", want: false},
+		{name: "browser handshake", upgrade: []string{"websocket"}, want: true},
+		{name: "case and spaces", upgrade: []string{" WebSocket "}, want: true},
+		{name: "token list", upgrade: []string{"h2c, websocket"}, want: true},
+		{name: "repeated header", upgrade: []string{"h2c", "websocket"}, want: true},
+		{name: "other protocol", upgrade: []string{"h2c"}, want: false},
+		{name: "prefix is not a match", upgrade: []string{"websocket2"}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(http.MethodGet, "/api/v4/stream/hep", nil)
+			for _, v := range tc.upgrade {
+				req.Header.Add("Upgrade", v)
+			}
+			if got := isWebSocketUpgrade(req); got != tc.want {
+				t.Fatalf("isWebSocketUpgrade() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A WebSocket handshake is a GET, so the write-method CSRF check never saw it.
+// A page on another origin of the same site could open the live HEP stream
+// with the victim's session cookie and read every frame.
+func TestJWTMiddleware_CookieWebSocketHandshakeNeedsTrustedOrigin(t *testing.T) {
+	const host = "homer.example:9080"
+	for _, tc := range []struct {
+		name      string
+		cookie    bool
+		bearer    bool
+		query     bool
+		websocket bool
+		origin    string
+		trusted   []string
+		want      int
+	}{
+		{name: "cookie, foreign origin", cookie: true, websocket: true, origin: "https://evil.example", want: http.StatusForbidden},
+		{name: "cookie, same host other port", cookie: true, websocket: true, origin: "http://homer.example:3000", want: http.StatusForbidden},
+		{name: "cookie, sibling subdomain", cookie: true, websocket: true, origin: "http://grafana.homer.example:9080", want: http.StatusForbidden},
+		{name: "cookie, opaque origin", cookie: true, websocket: true, origin: "null", want: http.StatusForbidden},
+		{name: "cookie, own origin", cookie: true, websocket: true, origin: "http://homer.example:9080", want: http.StatusNoContent},
+		{name: "cookie, trusted origin", cookie: true, websocket: true, origin: "https://ui.example.com", trusted: []string{"https://ui.example.com"}, want: http.StatusNoContent},
+		{name: "cookie, no origin (not a browser)", cookie: true, websocket: true, want: http.StatusNoContent},
+		{name: "cookie, plain GET from foreign origin is unchanged", cookie: true, origin: "https://evil.example", want: http.StatusNoContent},
+		{name: "bearer, foreign origin", bearer: true, websocket: true, origin: "https://evil.example", want: http.StatusNoContent},
+		{name: "access_token, foreign origin", query: true, websocket: true, origin: "https://evil.example", want: http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCookieAuthHandler(t)
+			for _, o := range tc.trusted {
+				h.trustedOrigins[o] = struct{}{}
+			}
+			token, _, err := h.generateToken("admin", true, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			middlewares := map[string]echo.MiddlewareFunc{
+				"v4":     h.JWTMiddlewareV4(),
+				"legacy": h.JWTMiddleware(),
+			}
+			for name, mw := range middlewares {
+				target := "/api/v4/stream/hep"
+				if tc.query {
+					target += "?access_token=" + token
+				}
+				req := httptest.NewRequest(http.MethodGet, target, nil)
+				req.Host = host
+				if tc.websocket {
+					req.Header.Set("Connection", "Upgrade")
+					req.Header.Set("Upgrade", "websocket")
+				}
+				if tc.origin != "" {
+					req.Header.Set("Origin", tc.origin)
+				}
+				if tc.cookie {
+					req.AddCookie(&http.Cookie{Name: "homer_session", Value: token})
+				}
+				if tc.bearer {
+					req.Header.Set("Authorization", "Bearer "+token)
+				}
+				rec := httptest.NewRecorder()
+				c := echo.New().NewContext(req, rec)
+				handler := mw(func(c echo.Context) error {
+					return c.NoContent(http.StatusNoContent)
+				})
+				if err := handler(c); err != nil {
+					t.Fatal(err)
+				}
+				if rec.Code != tc.want {
+					t.Fatalf("%s middleware: got %d want %d body=%s", name, rec.Code, tc.want, rec.Body.String())
+				}
+			}
+		})
+	}
+}
+
 func TestJWTMiddlewareV4_CookieCSRFBehindHostRewritingProxy(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

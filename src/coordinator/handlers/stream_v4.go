@@ -19,10 +19,13 @@ import (
 )
 
 // clientStreamUpgrader upgrades the UI's HTTP/1.1 request into a
-// WebSocket. Unlike the node-side upgrader we accept *any* origin here
-// because the UI is served from the same coordinator and behind the
-// operator-configured reverse proxy; tightening origin checks is the
-// deployment's job, not ours.
+// WebSocket. CheckOrigin accepts any origin because the decision depends
+// on how the caller authenticated, which the upgrader cannot see. The JWT
+// middleware makes it: a handshake authenticated by the session cookie
+// must come from the coordinator's own origin or from
+// coordinator.jwt.cookie_trusted_origins (cookieAuthNeedsOriginCheck).
+// Bearer, Auth-Token and ?access_token= callers carry no ambient
+// credential, so any origin may open the socket with them.
 var clientStreamUpgrader = websocket.Upgrader{
 	ReadBufferSize:  16 * 1024,
 	WriteBufferSize: 16 * 1024,
