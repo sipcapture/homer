@@ -64,7 +64,7 @@ func flightQuery(n *Node, query string) (string, int, error) {
 	if err != nil {
 		return "", 0, err
 	}
-	rows, err := n.queryDB().Query(prepared)
+	rows, err := queryContextRetryingStaleParquet(context.Background(), n.queryDB(), prepared)
 	if err != nil {
 		return "", 0, err
 	}
@@ -430,5 +430,109 @@ func TestPostgresRawSQLCannotReachTheCatalogDatabase(t *testing.T) {
 	text, _, err := flightQuery(n, "SHOW DATABASES")
 	if err != nil || !strings.Contains(text, "homer_lake") || strings.Contains(text, pc.Password) {
 		t.Errorf("SHOW DATABASES: %q %v", text, err)
+	}
+}
+
+// TestPostgresCatalogOutageKeepsTheDSNOutOfErrors: when the catalog database
+// is unreachable, DuckDB fails every query with the connection string it used.
+// The node returns query errors to the caller.
+func TestPostgresCatalogOutageKeepsTheDSNOutOfErrors(t *testing.T) {
+	dsn := os.Getenv("HOMER_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set HOMER_TEST_POSTGRES_DSN for PostgreSQL node integration")
+	}
+	ctx := context.Background()
+	admin, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close(ctx)
+	name := "homer_out_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
+		t.Fatal(err)
+	}
+	dropped := false
+	t.Cleanup(func() {
+		if !dropped {
+			_, _ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)")
+		}
+	})
+	pc, _ := pgx.ParseConfig(dsn)
+	if pc.Password == "" {
+		t.Fatal("HOMER_TEST_POSTGRES_DSN needs a password for this test")
+	}
+	u := url.URL{Scheme: "postgresql", Host: net.JoinHostPort(pc.Host, strconv.Itoa(int(pc.Port))), User: url.UserPassword(pc.User, pc.Password), Path: "/" + name, RawQuery: "sslmode=disable"}
+
+	data := filepath.Join(t.TempDir(), "data") + "/"
+	vol := config.VolumeConfig{Name: "default", Type: "local", CatalogType: "postgres", CatalogPath: u.String(), Path: data}
+	writer, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer.SetMaxOpenConns(1)
+	if _, err := writer.Exec("LOAD ducklake; LOAD postgres"); err != nil {
+		writer.Close()
+		t.Fatalf("load checksum-verified extensions (run scripts/download_duckdb_extensions.sh): %v", err)
+	}
+	if _, err := attachVolume(writer, "homer_lake", vol); err != nil {
+		writer.Close()
+		t.Fatal(err)
+	}
+	if _, err := writer.Exec("CREATE TABLE homer_lake.main.hep_proto_1_call (id BIGINT); INSERT INTO homer_lake.main.hep_proto_1_call VALUES (1)"); err != nil {
+		writer.Close()
+		t.Fatal(err)
+	}
+	writer.Close()
+
+	on := true
+	cfg := &config.NodeConfig{
+		DuckDBSandbox: &on,
+		DuckLake: config.DuckLakeConfig{
+			LakeName: "homer_lake",
+			Tuning:   config.DuckDBTuning{TempDirectory: filepath.Join(t.TempDir(), "spill")},
+			Volumes:  []config.VolumeConfig{vol},
+		},
+	}
+	db, vols, err := openNodeDuckDB(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	n := &Node{config: cfg, db: db, volumes: vols}
+
+	const query = "SELECT count(*) AS n FROM homer_lake.main.hep_proto_1_call"
+	if code, resp := rawQuery(t, n, query); code != http.StatusOK || !resp.Success {
+		t.Fatalf("search before the outage: %d %+v", code, resp)
+	}
+
+	// The outage: the catalog database goes away under the node.
+	if _, err := admin.Exec(ctx, "DROP DATABASE "+name+" WITH (FORCE)"); err != nil {
+		t.Fatal(err)
+	}
+	dropped = true
+
+	check := func(path, text string) {
+		t.Helper()
+		if text == "" {
+			t.Errorf("%s: the query still works, so this test proves nothing", path)
+			return
+		}
+		if strings.Contains(text, pc.Password) {
+			t.Errorf("%s: the error carries the catalog password: %s", path, text)
+		}
+		if strings.Contains(text, pc.User+":") {
+			t.Errorf("%s: the error carries the catalog user: %s", path, text)
+		}
+		if !strings.Contains(text, pc.Host) || !strings.Contains(text, name) {
+			t.Errorf("%s: the error lost the host or database an operator needs: %s", path, text)
+		}
+	}
+	_, resp := rawQuery(t, n, query)
+	check("POST /query", resp.Error)
+	_, _, err = flightQuery(n, query)
+	if err == nil {
+		check("FlightSQL", "")
+	} else {
+		check("FlightSQL", err.Error())
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/sipcapture/homer-core/src/storage/ducklake"
 	logger "github.com/sipcapture/homer-core/src/utils/logging"
 )
 
@@ -35,9 +36,10 @@ var parquetCacheResetMu sync.Mutex
 func queryContextRetryingStaleParquet(ctx context.Context, db *sql.DB, query string) (*sql.Rows, error) {
 	rows, err := db.QueryContext(ctx, query)
 	if err == nil || !staleParquetMagic(err) || !dropStaleParquetCache(ctx, db, err) {
-		return rows, err
+		return rows, ducklake.RedactError(err)
 	}
-	return db.QueryContext(ctx, query)
+	rows, err = db.QueryContext(ctx, query)
+	return rows, ducklake.RedactError(err)
 }
 
 // dropStaleParquetCache clears the external file cache when err is the sticky

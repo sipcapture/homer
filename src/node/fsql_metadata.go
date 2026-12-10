@@ -15,6 +15,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/apache/arrow-go/v18/arrow/flight/flightsql/schema_ref"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/sipcapture/homer-core/src/storage/ducklake"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -88,7 +89,7 @@ WHERE table_catalog NOT IN ('system', 'temp', 'memory')`
 	for rows.Next() {
 		var catalog, sch, name, typ string
 		if err := rows.Scan(&catalog, &sch, &name, &typ); err != nil {
-			return nil, nil, status.Errorf(codes.Internal, "tables scan: %v", err)
+			return nil, nil, status.Errorf(codes.Internal, "tables scan: %v", ducklake.RedactError(err))
 		}
 		catalogs = append(catalogs, catalog)
 		schemas = append(schemas, sch)
