@@ -33,6 +33,7 @@ import { DetailsTabProvider } from "@/components/details-tab/details-tab-provide
 import { WindowDock } from "@/components/ui/window-dock"
 import { useConfirm } from "@/components/ui/confirm-dialog"
 import { LoginPage } from './LoginPage'
+import { oauthErrorMessage } from '@/lib/oauthError'
 import { ForcePasswordChange } from './ForcePasswordChange'
 import { parseLoginProvidersPayload, type PasswordAuthMethodRow, type OAuthLoginProvider } from './loginProviders'
 import { toast } from 'sonner'
@@ -518,7 +519,7 @@ function App() {
     const params = new URLSearchParams(window.location.search)
     const oauthErr = params.get('oauth_error')
     if (oauthErr) {
-      toast.error(oauthErr)
+      toast.error(oauthErrorMessage(oauthErr))
       window.history.replaceState({}, '', window.location.pathname + window.location.hash)
       return
     }
