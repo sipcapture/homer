@@ -109,6 +109,13 @@ type AccountState struct {
 // its answers at once.
 const accountStateTTL = 5 * time.Second
 
+// accountStateGrace is how long past accountStateTTL an answer is still used
+// when the user database does not answer. Without it every request with a
+// session got 503 for as long as the database was slow or away, although the
+// coordinator knew a few seconds earlier that the session was good. An account
+// that is disabled during such an outage keeps its sessions for this long.
+const accountStateGrace = time.Minute
+
 const accountCacheLimit = 10000
 
 type accountAnswer struct {
@@ -136,6 +143,18 @@ func (a *accountCache) get(key string, now time.Time) (state AccountState, ok bo
 		return AccountState{}, false, a.changes
 	}
 	return answer.state, true, a.changes
+}
+
+// stale returns the last answer for key when it expired no more than
+// accountStateGrace ago.
+func (a *accountCache) stale(key string, now time.Time) (AccountState, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	answer, ok := a.entries[key]
+	if !ok || !now.Before(answer.expires.Add(accountStateGrace)) {
+		return AccountState{}, false
+	}
+	return answer.state, true
 }
 
 func (a *accountCache) put(key string, state AccountState, now time.Time, changes uint64) {
@@ -172,6 +191,9 @@ func (s *UserService) AccountState(ctx context.Context, username string) (Accoun
 		state = AccountState{Exists: true, Active: user.IsActive, SessionEpoch: user.SessionEpoch}
 	case err != nil && err.Error() == "user not found":
 	case err != nil:
+		if last, ok := s.accounts.stale(key, now); ok {
+			return last, nil
+		}
 		return AccountState{}, err
 	}
 	s.accounts.put(key, state, now, changes)

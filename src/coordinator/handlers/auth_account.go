@@ -101,6 +101,11 @@ func confirmCurrentPassword(c echo.Context, logins *loginThrottle, users *servic
 		return 0, ""
 	}
 	if current == "" {
+		if changesPassword && strings.TrimSpace(user.OAuthSubject) != "" {
+			// The account was made by a login through the identity
+			// provider, and nobody knows the password it was given.
+			return http.StatusBadRequest, "current_password is required. This account signs in through an identity provider; an administrator can set a password for it"
+		}
 		return http.StatusBadRequest, "current_password is required to change the password or the email address"
 	}
 	if loginThrottled(c, logins, user.Username) {

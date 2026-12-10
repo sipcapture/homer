@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func openDuckDBSettingsForTest(t *testing.T) *sql.DB {
@@ -186,5 +187,44 @@ func TestSessionEpochColumnIsAddedOnUpgrade(t *testing.T) {
 	}
 	if !state.Exists || !state.Active || state.SessionEpoch != 0 {
 		t.Fatalf("account from before the upgrade: %+v", state)
+	}
+}
+
+// TestAccountStateSurvivesAShortDatabaseOutage: every request with a session
+// asks for the state of its account. When the user database does not answer,
+// the last answer is used for accountStateGrace, so a slow database does not
+// turn every request into a 503. After that the error is returned.
+func TestAccountStateSurvivesAShortDatabaseOutage(t *testing.T) {
+	ctx := context.Background()
+	db := openDuckDBSettingsForTest(t)
+	users := NewUserService(db)
+	if _, err := users.CreateUser(ctx, "bob", "bob's first password", "bob@example.test", "Bob", false, true); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	known, err := users.AccountState(ctx, "bob")
+	if err != nil || !known.Exists || !known.Active {
+		t.Fatalf("state before the outage: %+v, %v", known, err)
+	}
+
+	expire := func(ago time.Duration) {
+		users.accounts.mu.Lock()
+		defer users.accounts.mu.Unlock()
+		answer := users.accounts.entries[accountKey("bob")]
+		answer.expires = time.Now().Add(-ago)
+		users.accounts.entries[accountKey("bob")] = answer
+	}
+	_ = db.Close()
+
+	expire(time.Second)
+	if state, err := users.AccountState(ctx, "bob"); err != nil || state != known {
+		t.Fatalf("one second after the answer expired: %+v, %v; want the last answer", state, err)
+	}
+	// An account nobody asked about before has no last answer.
+	if _, err := users.AccountState(ctx, "alice"); err == nil {
+		t.Fatal("unknown account during the outage: no error")
+	}
+	expire(accountStateGrace + time.Second)
+	if _, err := users.AccountState(ctx, "bob"); err == nil {
+		t.Fatal("the last answer is still used after accountStateGrace")
 	}
 }
