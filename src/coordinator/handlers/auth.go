@@ -371,7 +371,7 @@ func (h *AuthHandler) JWTMiddleware() echo.MiddlewareFunc {
 					"error": "Invalid token",
 				})
 			}
-			if src == authSourceCookie && isMutatingHTTPMethod(c.Request().Method) && !h.validateCSRFForCookieAuth(c) {
+			if src == authSourceCookie && cookieAuthNeedsOriginCheck(c.Request()) && !h.validateCSRFForCookieAuth(c) {
 				return c.JSON(http.StatusForbidden, map[string]interface{}{
 					"error": "CSRF validation failed",
 				})

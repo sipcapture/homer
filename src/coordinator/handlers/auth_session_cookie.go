@@ -114,6 +114,27 @@ func isMutatingHTTPMethod(method string) bool {
 	}
 }
 
+// isWebSocketUpgrade reports a WebSocket opening handshake. The Upgrade header
+// is a token list; browsers send exactly "websocket" and scripts cannot change it.
+func isWebSocketUpgrade(r *http.Request) bool {
+	for _, value := range r.Header.Values("Upgrade") {
+		for _, token := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "websocket") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// cookieAuthNeedsOriginCheck reports requests where a session cookie alone must
+// not be enough: writes, and WebSocket handshakes. A handshake is a GET, the
+// browser attaches the cookie to it from any same-site page, and the same-origin
+// policy does not apply to the socket afterwards, so the page reads every frame.
+func cookieAuthNeedsOriginCheck(r *http.Request) bool {
+	return isMutatingHTTPMethod(r.Method) || isWebSocketUpgrade(r)
+}
+
 func requestOrigin(c echo.Context) string {
 	scheme := "http"
 	if c.Request().TLS != nil || strings.EqualFold(c.Request().Header.Get("X-Forwarded-Proto"), "https") {
@@ -151,9 +172,9 @@ func (h *AuthHandler) originAllowed(origin, expected string) bool {
 	return ok
 }
 
-// validateCSRFForCookieAuth ensures cross-site POST/PUT/PATCH/DELETE cannot
-// ride the browser's session cookie (SameSite=Lax is the primary guard; this
-// is defense in depth for same-site subdomain issues).
+// validateCSRFForCookieAuth ensures cross-site POST/PUT/PATCH/DELETE and
+// WebSocket handshakes cannot ride the browser's session cookie (SameSite=Lax
+// is the primary guard; this is defense in depth for same-site subdomain issues).
 func (h *AuthHandler) validateCSRFForCookieAuth(c echo.Context) bool {
 	expected := requestOrigin(c)
 	if expected == "" {
