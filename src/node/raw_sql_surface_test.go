@@ -64,7 +64,7 @@ func flightQuery(n *Node, query string) (string, int, error) {
 	if err != nil {
 		return "", 0, err
 	}
-	rows, err := queryContextRetryingStaleParquet(context.Background(), n.queryDB(), prepared)
+	rows, err := queryUserSQL(context.Background(), n.queryDB(), prepared)
 	if err != nil {
 		return "", 0, err
 	}
@@ -86,6 +86,9 @@ func flightQuery(n *Node, query string) (string, int, error) {
 		}
 		fmt.Fprintf(&out, "%v\n", vals)
 		count++
+		if err := resultRowsExceeded(count); err != nil {
+			return "", count, err
+		}
 	}
 	return out.String(), count, rows.Err()
 }
@@ -547,5 +550,103 @@ func TestPostgresCatalogOutageKeepsTheDSNOutOfErrors(t *testing.T) {
 		check("FlightSQL", "")
 	} else {
 		check("FlightSQL", err.Error())
+	}
+}
+
+// TestRawSQLResultIsBounded: /query buffers the whole result as Go values
+// before it answers, which take many times the room the engine needs for the
+// same rows. A result over the budget must fail the query.
+//
+// This does not cover a result that the engine itself cannot hold: the driver
+// has DuckDB materialize the whole result before the first row is read, so
+// `SELECT * FROM range(10000000000)` never gets as far as this budget.
+func TestRawSQLResultIsBounded(t *testing.T) {
+	n, _ := sqliteLakeNode(t, config.S3Config{})
+
+	old := maxBufferedResultBytes
+	maxBufferedResultBytes = 1 << 20
+	t.Cleanup(func() { maxBufferedResultBytes = old })
+
+	for _, q := range []string{
+		"SELECT * FROM range(3000000)",
+		"SELECT repeat('x', 10000) AS s FROM range(1000)",
+	} {
+		code, resp := rawQuery(t, n, q)
+		if resp.Success || !strings.Contains(resp.Error, "too large") {
+			t.Errorf("%q: status %d success=%v error=%q rows=%d, want a result too large error", q, code, resp.Success, resp.Error, len(resp.Data))
+		}
+	}
+
+	// A result inside the budget is returned whole.
+	if code, resp := rawQuery(t, n, "SELECT * FROM range(1000)"); code != http.StatusOK || !resp.Success || len(resp.Data) != 1000 {
+		t.Errorf("range(1000): %d success=%v error=%q rows=%d", code, resp.Success, resp.Error, len(resp.Data))
+	}
+}
+
+// TestRawSQLRowLimit: the driver has DuckDB build the whole result before the
+// first row is read, outside memory_limit. Each of these queries passes the
+// validator and used to grow the node until the kernel ended it.
+func TestRawSQLRowLimit(t *testing.T) {
+	n, _ := sqliteLakeNode(t, config.S3Config{})
+	setResultRowLimit(1000)
+	t.Cleanup(func() { setResultRowLimit(0) })
+
+	for _, q := range []string{
+		"SELECT * FROM range(10000000000)",
+		"SELECT * FROM repeat('x', 10000000000)",
+		"SELECT a.range FROM range(1000000) a, range(1000000) b",
+		"WITH r AS (SELECT * FROM range(10000000000)) SELECT * FROM r",
+	} {
+		code, resp := rawQuery(t, n, q)
+		if resp.Success || !strings.Contains(resp.Error, "too large") {
+			t.Errorf("/query %q: status %d success=%v error=%q rows=%d, want a result too large error", q, code, resp.Success, resp.Error, len(resp.Data))
+		}
+		if _, rows, err := flightQuery(n, q); err == nil || !strings.Contains(err.Error(), "too large") {
+			t.Errorf("FlightSQL %q: %d rows, error %v, want a result too large error", q, rows, err)
+		}
+	}
+
+	// /query refuses comments; FlightSQL takes them, and a trailing one must
+	// not swallow the bracket that closes the wrapped query.
+	if _, rows, err := flightQuery(n, "SELECT * FROM range(10000000000) -- comment"); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Errorf("FlightSQL with a trailing comment: %d rows, error %v, want a result too large error", rows, err)
+	}
+
+	// A result of exactly the limit is whole, in its order and with its names.
+	code, resp := rawQuery(t, n, "SELECT range AS i, range AS j FROM range(1000) ORDER BY i DESC")
+	if code != http.StatusOK || !resp.Success || len(resp.Data) != 1000 {
+		t.Fatalf("1000 rows: %d success=%v error=%q rows=%d", code, resp.Success, resp.Error, len(resp.Data))
+	}
+	if first, last := fmt.Sprint(resp.Data[0]["i"]), fmt.Sprint(resp.Data[999]["j"]); first != "999" || last != "0" {
+		t.Errorf("order or column names changed: first i=%s, last j=%s", first, last)
+	}
+
+	// Statements that are not wrapped still run.
+	for _, q := range []string{"PRAGMA version", "SHOW DATABASES", "DESCRIBE homer_lake.main.hep_proto_1_call", "EXPLAIN SELECT 1"} {
+		if _, rows, err := flightQuery(n, q); err != nil || rows == 0 {
+			t.Errorf("%q over FlightSQL: %d rows, %v", q, rows, err)
+		}
+	}
+
+	// A negative setting removes the limit.
+	setResultRowLimit(-1)
+	if _, resp := rawQuery(t, n, "SELECT * FROM range(5000)"); !resp.Success || len(resp.Data) != 5000 {
+		t.Errorf("no limit: success=%v error=%q rows=%d", resp.Success, resp.Error, len(resp.Data))
+	}
+}
+
+func TestBoundedSQL(t *testing.T) {
+	setResultRowLimit(10)
+	t.Cleanup(func() { setResultRowLimit(0) })
+	for in, want := range map[string]string{
+		"SELECT 1":                             "SELECT * FROM (SELECT 1\n) AS _homer_bounded LIMIT 11",
+		" select 1 ; ":                         "SELECT * FROM (select 1\n) AS _homer_bounded LIMIT 11",
+		"WITH a AS (SELECT 1) SELECT * FROM a": "SELECT * FROM (WITH a AS (SELECT 1) SELECT * FROM a\n) AS _homer_bounded LIMIT 11",
+		"SHOW DATABASES":                       "SHOW DATABASES",
+		"PRAGMA version":                       "PRAGMA version",
+	} {
+		if got := boundedSQL(in); got != want {
+			t.Errorf("boundedSQL(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

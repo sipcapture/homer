@@ -359,6 +359,11 @@ type NodeConfig struct {
 	// still cannot read host files, write elsewhere, ATTACH or LOAD.
 	// nil = enabled (default); set false to opt out.
 	DuckDBSandbox *bool `json:"duckdb_sandbox" mapstructure:"duckdb_sandbox"`
+
+	// MaxResultRows is the largest number of rows one query on the node may
+	// return, over /query and over FlightSQL. A query with more rows fails.
+	// 0 uses the built-in default (1000000); a negative value removes the limit.
+	MaxResultRows int `json:"max_result_rows,omitempty" mapstructure:"max_result_rows" default:"0"`
 }
 
 // DuckDBSandboxEnabled reports whether the node query DuckDB is sandboxed.

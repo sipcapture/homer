@@ -13,6 +13,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -105,6 +106,7 @@ func New(cfg *config.NodeConfig) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	setResultRowLimit(cfg.MaxResultRows)
 
 	// Create DuckLake catalog with volume support
 	catalog := NewDuckLakeCatalog(db, cfg.DuckLake.LakeName, volumes)
@@ -580,12 +582,46 @@ func extractSQLLimit(sql string) int {
 	return n
 }
 
+// maxBufferedResultBytes bounds the result of one query that the node holds
+// in memory. /query answers with one JSON document, so the whole result is
+// buffered first as Go values, which take many times the room DuckDB needs
+// for the same rows. A variable so that tests can lower it.
+//
+// It does not bound what DuckDB holds: the driver has the engine materialize
+// the whole result before the first row can be read here.
+var maxBufferedResultBytes int64 = 512 << 20
+
+// errResultTooLarge is returned for a result over maxBufferedResultBytes.
+var errResultTooLarge = errors.New("query result is too large")
+
+// bufferedRowBytes estimates what one scanned row costs while it is held: the
+// map with its entries, and the text and bytes the values point to.
+func bufferedRowBytes(values []interface{}) int64 {
+	const rowOverhead, cellOverhead = 96, 48
+	size := int64(rowOverhead + cellOverhead*len(values))
+	for _, v := range values {
+		switch x := v.(type) {
+		case string:
+			size += int64(len(x))
+		case []byte:
+			size += int64(len(x))
+		case nil, bool, int8, int16, int32, int64, uint8, uint16, uint32, uint64, float32, float64, time.Time:
+		default:
+			// Lists, structs and maps: their size is not walked, a
+			// fixed share stands for them.
+			size += 256
+		}
+	}
+	return size
+}
+
 func scanAllSQLRows(rows *sql.Rows) ([]map[string]interface{}, []string, error) {
 	columns, err := rows.Columns()
 	if err != nil {
 		return nil, nil, err
 	}
 	var out []map[string]interface{}
+	var held int64
 	for rows.Next() {
 		values := make([]interface{}, len(columns))
 		ptrs := make([]interface{}, len(columns))
@@ -600,6 +636,14 @@ func scanAllSQLRows(rows *sql.Rows) ([]map[string]interface{}, []string, error) 
 			row[c] = values[i]
 		}
 		out = append(out, row)
+		if err := resultRowsExceeded(len(out)); err != nil {
+			return nil, nil, err
+		}
+		held += bufferedRowBytes(values)
+		if held > maxBufferedResultBytes {
+			return nil, nil, fmt.Errorf("%w: more than %d MiB after %d rows; add a LIMIT or narrow the query",
+				errResultTooLarge, maxBufferedResultBytes>>20, len(out))
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
@@ -745,7 +789,7 @@ func runSelectQuery(ctx context.Context, db *sql.DB, query string) ([]map[string
 }
 
 func scanSelectQuery(ctx context.Context, db *sql.DB, query string) ([]map[string]interface{}, []string, error) {
-	rows, err := db.QueryContext(ctx, query) //nolint:rowserrcheck // scanAllSQLRows checks rows.Err
+	rows, err := db.QueryContext(ctx, boundedSQL(query)) //nolint:rowserrcheck // scanAllSQLRows checks rows.Err
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1238,7 +1282,7 @@ func (n *Node) runSharedSelectWithMemoryPolicy(ctx context.Context, db *sql.DB, 
 }
 
 func (n *Node) querySelectMerged(ctx context.Context, sharedSQL string, sharedDB *sql.DB, tieredSQL string, tieredDB *sql.DB, originalSQL string) ([]map[string]interface{}, []string, error) {
-	rows1, err := queryContextRetryingStaleParquet(ctx, sharedDB, sharedSQL)
+	rows1, err := queryUserSQL(ctx, sharedDB, sharedSQL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("shared query: %w", err)
 	}
@@ -1248,7 +1292,7 @@ func (n *Node) querySelectMerged(ctx context.Context, sharedSQL string, sharedDB
 		return nil, nil, err
 	}
 
-	rows2, err := queryContextRetryingStaleParquet(ctx, tieredDB, tieredSQL)
+	rows2, err := queryUserSQL(ctx, tieredDB, tieredSQL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("tiered query: %w", err)
 	}

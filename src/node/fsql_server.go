@@ -137,7 +137,7 @@ func (s *fsqlServer) DoGetStatement(
 		return nil, nil, status.Errorf(codes.InvalidArgument, "SQL validation failed: %v", err)
 	}
 	db := s.node.queryDB()
-	rows, err := queryContextRetryingStaleParquet(ctx, db, query)
+	rows, err := queryUserSQL(ctx, db, query)
 	if err != nil {
 		return nil, nil, status.Errorf(codes.Internal, "query failed: %v", err)
 	}
