@@ -90,3 +90,40 @@ func FuzzParse(f *testing.F) {
 		_ = parseUnguarded(packet)
 	})
 }
+
+// The protocol type selects the storage table (hep_proto_<type>_default),
+// which is created on the first packet. HEPv3 has one byte for it; the
+// protobuf encoding has 32 bits and must not widen the range.
+func TestProtocolTypeStaysInTheHEPRange(t *testing.T) {
+	for _, tc := range []struct {
+		protoType uint32
+		accepted  bool
+	}{
+		{100, true},
+		{255, true},
+		{256, false},
+		{70000, false},
+		{1<<32 - 1, false},
+	} {
+		packet, err := (&HEP{Version: 3, ProtoType: tc.protoType, Payload: "x", CID: "c"}).Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		hep, err := allFormats.Decode(packet)
+		if tc.accepted {
+			if err != nil {
+				t.Errorf("protocol type %d: %v", tc.protoType, err)
+				continue
+			}
+			if hep.ProtoType != tc.protoType {
+				t.Errorf("protocol type %d decoded as %d", tc.protoType, hep.ProtoType)
+			}
+			ReleaseHEP(hep)
+			continue
+		}
+		if err == nil {
+			t.Errorf("protocol type %d was accepted", tc.protoType)
+			ReleaseHEP(hep)
+		}
+	}
+}
