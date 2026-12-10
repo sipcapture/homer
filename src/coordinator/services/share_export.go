@@ -31,7 +31,9 @@ func (s *ShareExportService) cleanupExpired(ctx context.Context) {
 	if s == nil || s.db == nil {
 		return
 	}
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM export_share_links WHERE expires_at < now()`)
+	// expires_at holds a UTC wall clock. The database's now() would read it in
+	// the timezone of this host, so compare with the same clock that wrote it.
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM export_share_links WHERE expires_at < ?`, time.Now().UTC())
 }
 
 // Create stores payload JSON and returns a new share id (32 hex chars). Default TTL 72h.
@@ -84,8 +86,8 @@ func (s *ShareExportService) GetPayload(ctx context.Context, id string) ([]byte,
 
 	var raw string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT payload FROM export_share_links WHERE id = ? AND expires_at > now()`,
-		id,
+		`SELECT payload FROM export_share_links WHERE id = ? AND expires_at > ?`,
+		id, time.Now().UTC(),
 	).Scan(&raw)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("share link not found or expired")
