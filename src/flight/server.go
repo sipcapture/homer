@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	airport "github.com/hugr-lab/airport-go"
+	"github.com/sipcapture/homer-core/src/fsqlauth"
 	logger "github.com/sipcapture/homer-core/src/utils/logging"
 	"google.golang.org/grpc"
 )
@@ -69,7 +70,7 @@ func NewFlightServer(config ServerConfig) (*FlightServer, error) {
 	// Add authentication if configured
 	if config.AuthToken != "" {
 		airportConfig.Auth = airport.BearerAuth(func(token string) (string, error) {
-			if token == config.AuthToken {
+			if fsqlauth.TokenEqual(config.AuthToken, token) {
 				return "homer-user", nil
 			}
 			return "", airport.ErrUnauthorized

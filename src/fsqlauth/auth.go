@@ -120,6 +120,14 @@ func basicMatches(b64, expected string) bool {
 	return tokenEq(expected, pass) || tokenEq(expected, user)
 }
 
+// TokenEqual reports whether got is the expected token. It takes the same
+// time for every got of the right length, so the answer time does not show
+// how many leading characters were right. An empty expected token matches
+// nothing.
+func TokenEqual(expected, got string) bool {
+	return expected != "" && subtle.ConstantTimeCompare([]byte(expected), []byte(got)) == 1
+}
+
 func tokenEq(expected, got string) bool {
 	expected = strings.TrimSpace(expected)
 	got = strings.TrimSpace(got)
