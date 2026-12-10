@@ -163,7 +163,7 @@ curl -H "Authorization: Bearer <JWT>" \
 
 Notes:
 
-- `check=true` (default) performs a provider ping (`/models` for OpenAI-compatible API).
+- `check=true` (default) performs a provider ping (`/models` for OpenAI-compatible API). The ping needs an administrator token; other users get the configured status without `base_url` and `detail`.
 - `check=false` returns config/runtime status without network call.
 
 ## 4. Mode Semantics

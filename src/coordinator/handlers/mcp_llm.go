@@ -104,7 +104,13 @@ func (h *SearchHandler) V4MCPLLMStatus(c echo.Context) error {
 	// OpenAI-compatible providers (Ollama, vLLM, LM Studio) do not require an
 	// Authorization header and would otherwise be incorrectly reported as
 	// unreachable purely because the operator did not set an API key.
-	if shouldCheck && enabled && baseURL != "" {
+	//
+	// Only an administrator can make the coordinator call the provider, and
+	// only an administrator is told where it is and what it answered: the
+	// address is often internal, and the error text of a failed call repeats
+	// it together with whatever the provider sent back.
+	admin := isAdmin(c)
+	if shouldCheck && admin && enabled && baseURL != "" {
 		checked = true
 		if err := h.pingLLMProvider(c.Request().Context(), &cfg); err != nil {
 			detail = err.Error()
@@ -114,22 +120,25 @@ func (h *SearchHandler) V4MCPLLMStatus(c echo.Context) error {
 		}
 	}
 
-	resp := llmStatusResponse{
-		Data: map[string]any{
-			"enabled":            enabled,
-			"provider":           provider,
-			"provider_supported": true, // any OpenAI-compatible endpoint
-			"base_url":           baseURL,
-			"model":              model,
-			"key_configured":     keyConfigured,
-			"checked":            checked,
-			"reachable":          reachable,
-			"detail":             detail,
-		},
-		Meta: buildMeta(c, ""),
+	data := map[string]any{
+		"enabled":            enabled,
+		"provider":           provider,
+		"provider_supported": true, // any OpenAI-compatible endpoint
+		"model":              model,
+		"key_configured":     keyConfigured,
+		"checked":            checked,
+		"reachable":          reachable,
 	}
-	return c.JSON(http.StatusOK, resp)
+	if admin {
+		data["base_url"] = baseURL
+		data["detail"] = detail
+	}
+	return c.JSON(http.StatusOK, llmStatusResponse{Data: data, Meta: buildMeta(c, "")})
 }
+
+// llmPingBodyLimit is how much of the provider's answer to the status check
+// is read.
+const llmPingBodyLimit = 2048
 
 func (h *SearchHandler) pingLLMProvider(ctx context.Context, cfg *config.MCPLLMConfig) error {
 	if cfg == nil {
@@ -161,7 +170,8 @@ func (h *SearchHandler) pingLLMProvider(ctx context.Context, cfg *config.MCPLLMC
 		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	// Only the start of an error body is reported, so only that much is read.
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, llmPingBodyLimit))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("provider check failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}

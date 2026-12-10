@@ -8,6 +8,7 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo/v4"
 	"github.com/sipcapture/homer-core/src/config"
 	"github.com/sipcapture/homer-core/src/coordinator/services"
@@ -309,6 +311,7 @@ func TestV4MCPLLMStatus_OllamaPingNoAPIKey(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/v4/mcp/llm/status", nil)
 	c := e.NewContext(req, rec)
+	c.Set("user", &jwt.Token{Valid: true, Claims: &JWTClaims{Username: "admin", Admin: true}})
 
 	if err := h.V4MCPLLMStatus(c); err != nil {
 		t.Fatalf("V4MCPLLMStatus: %v", err)
@@ -356,4 +359,80 @@ func TestNewSearchHandler_LLMDisabledMeansNilClient(t *testing.T) {
 	if nilClient.Enabled() {
 		t.Fatal("nil-receiver Enabled() must return false")
 	}
+}
+
+// The status of the AI search helper is read by every user of the search
+// panel. It used to carry the provider address and, after a failed check, the
+// error text with that address and the provider's answer, and every call made
+// the coordinator contact the provider and read its whole answer into memory.
+func TestV4MCPLLMStatus_ProviderDetailsAreForAdministrators(t *testing.T) {
+	var pingHits int32
+	const secretNote = "internal-billing-note-4711"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&pingHits, 1)
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(secretNote))
+		// A provider, or whatever answers at that address, can send any amount.
+		_, _ = w.Write(bytes.Repeat([]byte("x"), 4<<20))
+	}))
+	defer srv.Close()
+
+	cfg := &config.MCPConfig{}
+	cfg.LLM = config.MCPLLMConfig{Enable: true, Provider: "ollama", BaseURL: srv.URL, Model: "llama3.1", TimeoutSec: 5}
+	h := NewSearchHandler(services.NewFlightService(nil, 0, false), nil, cfg, nil, nil, 0, nil, "", 0)
+
+	status := func(t *testing.T, admin bool) (map[string]any, string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		c := echo.New().NewContext(httptest.NewRequest(http.MethodGet, "/api/v4/mcp/llm/status", nil), rec)
+		c.Set("user", &jwt.Token{Valid: true, Claims: &JWTClaims{Username: "someone", Admin: admin}})
+		if err := h.V4MCPLLMStatus(c); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status %d body=%s", rec.Code, rec.Body.String())
+		}
+		var body struct {
+			Data map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body.Data, rec.Body.String()
+	}
+
+	t.Run("user", func(t *testing.T) {
+		data, raw := status(t, false)
+		if n := atomic.LoadInt32(&pingHits); n != 0 {
+			t.Fatalf("a non-admin request made the coordinator call the provider %d times", n)
+		}
+		host := strings.TrimPrefix(srv.URL, "http://")
+		if strings.Contains(raw, host) || strings.Contains(raw, secretNote) {
+			t.Fatalf("provider address or answer in a non-admin response: %s", raw)
+		}
+		if _, ok := data["base_url"]; ok {
+			t.Fatalf("base_url in a non-admin response: %s", raw)
+		}
+		// What the search panel needs is still there.
+		if data["enabled"] != true || data["model"] != "llama3.1" || data["provider"] != "ollama" {
+			t.Fatalf("status for the search panel: %s", raw)
+		}
+	})
+
+	t.Run("administrator", func(t *testing.T) {
+		data, raw := status(t, true)
+		if n := atomic.LoadInt32(&pingHits); n != 1 {
+			t.Fatalf("provider called %d times, want 1", n)
+		}
+		if data["base_url"] != srv.URL || data["checked"] != true || data["reachable"] != false {
+			t.Fatalf("administrator status: %s", raw)
+		}
+		detail, _ := data["detail"].(string)
+		if !strings.Contains(detail, "403") || !strings.Contains(detail, secretNote) {
+			t.Fatalf("detail does not describe the failure: %q", detail)
+		}
+		if len(detail) > 4096 {
+			t.Fatalf("detail carries %d bytes of the provider's answer", len(detail))
+		}
+	})
 }
