@@ -8,6 +8,8 @@
 package handlers
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -22,6 +24,28 @@ type ImportsHandler struct {
 
 func NewImportsHandler(flight *services.FlightService) *ImportsHandler {
 	return &ImportsHandler{flight: flight}
+}
+
+// maxPcapImportRequestBytes bounds the whole multipart body: the capture plus
+// the form fields and part headers around it.
+const maxPcapImportRequestBytes = maxPcapImportBytes + (1 << 20)
+
+func writePcapTooLarge(c echo.Context) error {
+	return writeError(c, http.StatusRequestEntityTooLarge, "Payload Too Large",
+		fmt.Sprintf("pcap exceeds max size (%d bytes)", maxPcapImportBytes))
+}
+
+// isRequestBodyTooLarge reports an http.MaxBytesReader overflow. The multipart
+// parser does not always wrap the error, so the message is matched as well.
+func isRequestBodyTooLarge(err error) bool {
+	if err == nil {
+		return false
+	}
+	var sizeErr *http.MaxBytesError
+	if errors.As(err, &sizeErr) {
+		return true
+	}
+	return strings.Contains(err.Error(), "request body too large")
 }
 
 type ImportResponseV4 struct {
@@ -40,18 +64,35 @@ func (h *ImportsHandler) V4ImportsPcap(c echo.Context) error {
 		return writeError(c, http.StatusServiceUnavailable, "Service Unavailable", "flight service not configured")
 	}
 
+	// importPcapSIP rejects more than maxPcapImportBytes, but only after the
+	// whole upload was spooled to the temp directory and read into memory.
+	// Stop reading at the limit instead.
+	if c.Request().ContentLength > maxPcapImportRequestBytes {
+		return writePcapTooLarge(c)
+	}
+	c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, maxPcapImportRequestBytes)
+
 	file, err := c.FormFile("file")
 	if err != nil || file == nil {
+		if isRequestBodyTooLarge(err) {
+			return writePcapTooLarge(c)
+		}
 		return writeError(c, http.StatusBadRequest, "Bad Request", "file is required")
+	}
+	if file.Size > maxPcapImportBytes {
+		return writePcapTooLarge(c)
 	}
 	src, err := file.Open()
 	if err != nil {
 		return writeError(c, http.StatusBadRequest, "Bad Request", "Failed to read file")
 	}
-	raw, readErr := io.ReadAll(src)
+	raw, readErr := io.ReadAll(io.LimitReader(src, maxPcapImportBytes+1))
 	src.Close()
 	if readErr != nil {
 		return writeError(c, http.StatusBadRequest, "Bad Request", "Failed to read file body")
+	}
+	if len(raw) > maxPcapImportBytes {
+		return writePcapTooLarge(c)
 	}
 
 	ov := c.FormValue("override_to_current_time")
