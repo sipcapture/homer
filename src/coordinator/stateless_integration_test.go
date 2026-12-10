@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -331,31 +332,73 @@ func runStatelessReplicaIntegration(t *testing.T, combined bool) {
 		expect(t, addresses[1], http.MethodGet, "/api/v4/me", token, "", http.StatusUnauthorized)
 	})
 	t.Run("OAuth PKCE handoff and replay", func(t *testing.T) {
-		headers, _ := expect(t, addresses[0], http.MethodGet, "/api/v4/auth/oauth2/scale/redirect", "", "", http.StatusFound)
-		location, err := url.Parse(headers.Get("Location"))
+		// The replicas answer under one hostname, so a browser carries the
+		// OAuth flow cookie from the replica that set it to the other one.
+		jar, err := cookiejar.New(nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		challengeMu.Lock()
-		challenge = location.Query().Get("code_challenge")
-		challengeMu.Unlock()
-		state := location.Query().Get("state")
-		if state == "" {
-			t.Fatal("missing OAuth state")
+		browser := &http.Client{Timeout: client.Timeout, CheckRedirect: client.CheckRedirect, Jar: jar}
+		visit := func(t *testing.T, via *http.Client, base, method, path, body string, status int) (http.Header, []byte) {
+			t.Helper()
+			req, err := http.NewRequest(method, base+path, strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := via.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			payload, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+			if err != nil || resp.StatusCode != status {
+				t.Fatalf("%s %s: status=%d want=%d error=%v body=%s", method, path, resp.StatusCode, status, err, payload)
+			}
+			return resp.Header, payload
 		}
-		callback := "/api/v4/auth/oauth2/scale/callback?code=valid-code&state=" + url.QueryEscape(state)
-		headers, _ = expect(t, addresses[1], http.MethodGet, callback, "", "", http.StatusFound)
-		location, err = url.Parse(headers.Get("Location"))
-		if err != nil {
-			t.Fatal(err)
+		startLogin := func(t *testing.T) string {
+			t.Helper()
+			headers, _ := visit(t, browser, addresses[0], http.MethodGet, "/api/v4/auth/oauth2/scale/redirect", "", http.StatusFound)
+			location, err := url.Parse(headers.Get("Location"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			challengeMu.Lock()
+			challenge = location.Query().Get("code_challenge")
+			challengeMu.Unlock()
+			state := location.Query().Get("state")
+			if state == "" {
+				t.Fatal("missing OAuth state")
+			}
+			return "/api/v4/auth/oauth2/scale/callback?code=valid-code&state=" + url.QueryEscape(state)
 		}
-		oneTime := location.Query().Get("token")
+		oneTimeToken := func(t *testing.T, headers http.Header) string {
+			t.Helper()
+			location, err := url.Parse(headers.Get("Location"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return location.Query().Get("token")
+		}
+
+		// The other replica knows which browser started the login: a client
+		// without the flow cookie gets no login token for it.
+		callback := startLogin(t)
+		headers, _ := visit(t, client, addresses[1], http.MethodGet, callback, "", http.StatusFound)
+		if got := oneTimeToken(t, headers); got != "" {
+			t.Fatalf("callback from another browser produced a login token: %s", headers.Get("Location"))
+		}
+
+		callback = startLogin(t)
+		headers, _ = visit(t, browser, addresses[1], http.MethodGet, callback, "", http.StatusFound)
+		oneTime := oneTimeToken(t, headers)
 		if oneTime == "" {
-			t.Fatalf("OAuth callback failed: %s", location.String())
+			t.Fatalf("OAuth callback failed: %s", headers.Get("Location"))
 		}
-		expect(t, addresses[0], http.MethodGet, callback, "", "", http.StatusBadRequest)
+		visit(t, browser, addresses[0], http.MethodGet, callback, "", http.StatusBadRequest)
 		body := fmt.Sprintf(`{"token":%q}`, oneTime)
-		_, payload := expect(t, addresses[0], http.MethodPost, "/api/v4/auth/oauth2/token", "", body, http.StatusCreated)
+		_, payload := visit(t, browser, addresses[0], http.MethodPost, "/api/v4/auth/oauth2/token", body, http.StatusCreated)
 		var result struct {
 			Data struct {
 				Token string `json:"token"`
@@ -365,6 +408,6 @@ func runStatelessReplicaIntegration(t *testing.T, combined bool) {
 			t.Fatal("missing OAuth JWT")
 		}
 		expect(t, addresses[1], http.MethodGet, "/api/v4/me", result.Data.Token, "", http.StatusOK)
-		expect(t, addresses[1], http.MethodPost, "/api/v4/auth/oauth2/token", "", body, http.StatusUnauthorized)
+		visit(t, browser, addresses[1], http.MethodPost, "/api/v4/auth/oauth2/token", body, http.StatusUnauthorized)
 	})
 }
