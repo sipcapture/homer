@@ -83,9 +83,9 @@ func (h *ExportsHandler) V4ExportsCreate(c echo.Context) error {
 		return writeError(c, http.StatusUnauthorized, "Unauthorized", "Not authenticated")
 	}
 
-	if h.shared != nil {
-		c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, maxExportRequestBytes)
-	}
+	// The local store writes the request to disk, so it needs the cap as much
+	// as the shared one.
+	c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, maxExportRequestBytes)
 	var req ExportRequestV4
 	if err := c.Bind(&req); err != nil {
 		var sizeErr *http.MaxBytesError
@@ -130,8 +130,19 @@ func (h *ExportsHandler) V4ExportsCreate(c echo.Context) error {
 			return writeError(c, http.StatusServiceUnavailable, "Service Unavailable", "Failed to store export")
 		}
 	} else {
-		filePath, contentType, err := writeExportFile(job.ID, job.Type, req.Query)
+		// Reserve the slot before writing, so a user at the limit cannot
+		// leave files behind.
+		if err := h.store.Add(job); err != nil {
+			return writeError(c, http.StatusTooManyRequests, "Too Many Requests", "At most 10 unexpired exports are allowed per user; retry after an export expires")
+		}
+		baseDir, err := h.store.exportDir()
 		if err != nil {
+			h.store.Delete(job.ID)
+			return writeError(c, http.StatusInternalServerError, "Server Error", "Failed to create export file")
+		}
+		filePath, contentType, err := writeExportFile(baseDir, job.ID, job.Type, req.Query)
+		if err != nil {
+			h.store.Delete(job.ID)
 			return writeError(c, http.StatusInternalServerError, "Server Error", "Failed to create export file")
 		}
 		job.FilePath, job.ContentType = filePath, contentType
@@ -211,12 +222,9 @@ func isExportTypeAllowed(value string) bool {
 	}
 }
 
-func writeExportFile(exportID, exportType string, query interface{}) (string, string, error) {
-	baseDir := filepath.Join(os.TempDir(), "homer-exports")
-	if err := os.MkdirAll(baseDir, 0o755); err != nil {
-		return "", "", err
-	}
-
+// writeExportFile writes the export into baseDir, readable by the coordinator
+// account only. The body holds the user's search query.
+func writeExportFile(baseDir, exportID, exportType string, query interface{}) (string, string, error) {
 	var (
 		ext         string
 		contentType string
@@ -238,7 +246,7 @@ func writeExportFile(exportID, exportType string, query interface{}) (string, st
 	if err != nil {
 		return "", "", err
 	}
-	if err := os.WriteFile(filePath, payload, 0o644); err != nil {
+	if err := os.WriteFile(filePath, payload, 0o600); err != nil {
 		return "", "", err
 	}
 	return filePath, contentType, nil
