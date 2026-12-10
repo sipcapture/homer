@@ -780,6 +780,9 @@ func runSelectQuery(ctx context.Context, db *sql.DB, query string) ([]map[string
 	if err := ensureReadOnlySingleStatement(query); err != nil {
 		return nil, nil, err
 	}
+	// The row limit goes on after the checks above, which read the query as
+	// the caller wrote it.
+	query = boundedSQL(query)
 	data, cols, err := scanSelectQuery(ctx, db, query)
 	if err == nil || !staleParquetMagic(err) || !dropStaleParquetCache(ctx, db, err) {
 		return data, cols, ducklake.RedactError(err)
@@ -789,7 +792,7 @@ func runSelectQuery(ctx context.Context, db *sql.DB, query string) ([]map[string
 }
 
 func scanSelectQuery(ctx context.Context, db *sql.DB, query string) ([]map[string]interface{}, []string, error) {
-	rows, err := db.QueryContext(ctx, boundedSQL(query)) //nolint:rowserrcheck // scanAllSQLRows checks rows.Err
+	rows, err := db.QueryContext(ctx, query) //nolint:rowserrcheck // scanAllSQLRows checks rows.Err
 	if err != nil {
 		return nil, nil, err
 	}
