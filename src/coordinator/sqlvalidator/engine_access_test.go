@@ -223,3 +223,33 @@ func TestExpressionsCannotReachEngineCredentialsOrFiles(t *testing.T) {
 		}
 	}
 }
+
+// TestViewsOverBlockedFunctionsAreRefused: DuckDB ships views over some of its
+// catalog functions. `SELECT path FROM duckdb_databases` returns what
+// `duckdb_databases()` returns, the DSN of a PostgreSQL catalog included.
+func TestViewsOverBlockedFunctionsAreRefused(t *testing.T) {
+	for _, q := range []string{
+		"SELECT * FROM duckdb_databases",
+		"SELECT path FROM duckdb_databases d",
+		"SELECT path FROM main.duckdb_databases",
+		"SELECT path FROM system.main.duckdb_databases",
+		`SELECT path FROM "duckdb_databases"`,
+		"SELECT * FROM pragma_database_list",
+		"SELECT file FROM system.main.pragma_database_list",
+		"WITH d AS (SELECT * FROM duckdb_databases) SELECT * FROM d",
+		"SELECT (SELECT max(path) FROM duckdb_databases)",
+	} {
+		if err := ValidateRawSQL(q); err == nil {
+			t.Errorf("%q: accepted", q)
+		}
+	}
+	if err := ValidateExpression("(SELECT max(path) FROM duckdb_databases)", ExprSelect); err == nil {
+		t.Error("expression reading duckdb_databases: accepted")
+	}
+	// The catalog views that list names stay readable.
+	for _, q := range []string{"SELECT * FROM duckdb_tables", "SELECT * FROM duckdb_columns", "SELECT * FROM pg_database", "SHOW DATABASES"} {
+		if err := ValidateRawSQL(q); err != nil {
+			t.Errorf("%q: %v", q, err)
+		}
+	}
+}

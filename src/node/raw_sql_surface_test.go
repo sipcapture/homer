@@ -650,3 +650,65 @@ func TestBoundedSQL(t *testing.T) {
 		}
 	}
 }
+
+// TestNoInternalViewShowsTheCatalogPathOrTheS3Keys reads every view DuckDB
+// ships through raw SQL. The table functions are covered by
+// TestEveryTableFunctionIsClassified; a view over one of them needs no
+// brackets and so gets past the call check of the validator.
+func TestNoInternalViewShowsTheCatalogPathOrTheS3Keys(t *testing.T) {
+	const secret = "s3-secret-that-must-not-leave-the-node"
+	n, db := sqliteLakeNode(t, config.S3Config{
+		Region: "us-east-1", AccessKeyID: "AKIAHOMERTEST", SecretAccessKey: secret,
+	})
+
+	// The paths of the attached databases. For the lake that is the catalog
+	// it was attached with: a file here, the DSN with a PostgreSQL catalog.
+	var paths []string
+	pathRows, err := db.Query("SELECT path FROM duckdb_databases() WHERE path IS NOT NULL AND length(path) > 8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for pathRows.Next() {
+		var path string
+		if err := pathRows.Scan(&path); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, path)
+	}
+	pathRows.Close()
+	if len(paths) == 0 {
+		t.Fatal("no attached database has a path; the test no longer knows what must stay hidden")
+	}
+
+	rows, err := db.Query("SELECT DISTINCT schema_name, view_name FROM duckdb_views() WHERE internal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var views []string
+	for rows.Next() {
+		var schema, name string
+		if err := rows.Scan(&schema, &name); err != nil {
+			t.Fatal(err)
+		}
+		views = append(views, name, schema+"."+name, "system."+schema+"."+name)
+	}
+	rows.Close()
+	if len(views) < 60 {
+		t.Fatalf("only %d internal views listed; the query no longer sees them", len(views)/3)
+	}
+
+	for _, view := range views {
+		q := "SELECT * FROM " + view
+		_, resp := rawQuery(t, n, q)
+		out, _, _ := flightQuery(n, q)
+		shown := out + fmt.Sprint(resp.Data)
+		for _, path := range paths {
+			if strings.Contains(shown, path) {
+				t.Errorf("%q returns the path of an attached database (%s)", q, path)
+			}
+		}
+		if strings.Contains(shown, secret) {
+			t.Errorf("%q returns the S3 secret", q)
+		}
+	}
+}

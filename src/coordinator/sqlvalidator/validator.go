@@ -576,9 +576,13 @@ var blockedFunctions = map[string]bool{
 	"DUCKDB_DATABASES": true,
 }
 
-// blockedRelations are views over the functions above.
+// blockedRelations are views over the functions above. A view is read without
+// brackets (`SELECT path FROM duckdb_databases`), so the call check in
+// isBlockedRoutine does not see it. The names are refused wherever they stand.
 var blockedRelations = map[string]bool{
-	"PG_SETTINGS": true,
+	"PG_SETTINGS":          true,
+	"DUCKDB_DATABASES":     true,
+	"PRAGMA_DATABASE_LIST": true,
 }
 
 // ducklakeReadOnly are the DuckLake functions that only report something.
