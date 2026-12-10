@@ -168,12 +168,13 @@ func TestRefreshCredentialChainSecrets_HoldsRefreshMu(t *testing.T) {
 func TestStopCredentialChainRefresh_WaitsForInFlight(t *testing.T) {
 	n := &Node{}
 	n.stopSecretRefresh = make(chan struct{})
+	stop := n.stopSecretRefresh // as in Start: the field is cleared by stopCredentialChainRefresh
 	n.secretRefreshWg.Add(1)
 	started := make(chan struct{})
 	go func() {
 		defer n.secretRefreshWg.Done()
 		close(started)
-		<-n.stopSecretRefresh
+		<-stop
 		time.Sleep(80 * time.Millisecond)
 	}()
 	<-started
