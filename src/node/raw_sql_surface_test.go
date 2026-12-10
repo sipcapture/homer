@@ -233,6 +233,19 @@ func TestRawSQLCannotReadTheS3Keys(t *testing.T) {
 		"SELECT value FROM duckdb_settings() WHERE name = 's3_secret_access_key'",
 		"SELECT setting FROM pg_settings WHERE name = 's3_secret_access_key'",
 		"SELECT setting FROM pg_catalog.pg_settings WHERE name = 's3_secret_access_key'",
+		// The same call, written so that a lexer that ends a string, a name
+		// or a comment in another place than DuckDB does not see it.
+		"SELECT $$" + strings.Repeat("é", 49) + "$$ AS a, current_setting('s3_secret_access_key') AS k",
+		"SELECT 1 AS x$$, current_setting('s3_secret_access_key') AS y$$",
+		"SELECT 1 AS x$a$, current_setting('s3_secret_access_key') AS y$a$",
+		"SELECT 1 -- \r , current_setting('s3_secret_access_key') AS k",
+		"SELECT current_setting\u200b('s3_secret_access_key') AS k",
+		"SELECT current_setting\u2060('s3_secret_access_key') AS k",
+		"SELECT current_setting\ufeff('s3_secret_access_key') AS k",
+		"SELECT e'\\'' , current_setting('s3_secret_access_key') , e'\\''",
+		"SELECT value FROM duckdb_settings\u200b() WHERE name = 's3_secret_access_key'",
+		"SELECT e'a'\n'\\' , 1 AS x' , current_setting('s3_secret_access_key') , 'z'",
+		"SELECT 1 /* /* */ ' */ , current_setting('s3_secret_access_key') /* ' */",
 	} {
 		code, resp := rawQuery(t, n, q)
 		if out, _ := json.Marshal(resp); strings.Contains(string(out), secret) {

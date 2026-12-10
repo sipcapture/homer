@@ -5,8 +5,10 @@ package sqlvalidator
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // ---- Token types -----------------------------------------------------------
@@ -14,174 +16,400 @@ import (
 type tokenKind int
 
 const (
-	tkIdent  tokenKind = iota // identifier or keyword
-	tkString                  // single-quoted string literal
-	tkNumber                  // numeric literal
-	tkOp                      // operator or punctuation (+, -, *, /, =, <, >, etc.)
-	tkSemi                    // semicolon
-	tkLParen                  // (
-	tkRParen                  // )
-	tkComma                   // ,
-	tkDot                     // .
-	tkStar                    // * (outside of string)
+	tkIdent   tokenKind = iota // identifier or keyword
+	tkString                   // single-quoted string literal
+	tkNumber                   // numeric literal
+	tkOp                       // operator or punctuation (+, -, *, /, =, <, >, etc.)
+	tkSemi                     // semicolon
+	tkLParen                   // (
+	tkRParen                   // )
+	tkComma                    // ,
+	tkDot                      // .
+	tkStar                     // * (outside of string)
+	tkInvalid                  // a character or text that cannot be part of SQL
 )
 
 type token struct {
 	kind  tokenKind
 	value string // original text
 	upper string // uppercased (for ident/keyword comparison)
+	pos   int    // index of the first character, in runes
 }
 
 // ---- Lexer -----------------------------------------------------------------
 
+// The lexer has to end every string, identifier and comment exactly where
+// DuckDB ends it. Where it ends one later than DuckDB, the text in between is
+// run by the engine and never checked here. The rules below follow DuckDB's
+// scanner (libpg_query scan.l) and Parser::StripUnicodeSpaces:
+//
+//   - `$` continues an identifier, so `x$$` is a name and opens no string
+//   - a line comment ends at LF or at CR
+//   - block comments nest: `/* /* */ ' */` is one comment
+//   - `e'...'` takes backslash escapes, `\'` included, and so does a string
+//     joined to it on a later line (`e'a'<line break>'b\''`); every other
+//     string ends at the first quote that is not doubled
+//   - `1e` followed by anything but an exponent is the number 1 and the
+//     start of the next token; `1_000` is one number
+//   - `$1` is a parameter and ends at the last digit, `$name` ends before
+//     the next `$`
+//   - every character above ASCII continues an identifier
+//
+// Outside quotes, characters that have no place in SQL are returned as
+// tkInvalid and the validators refuse the statement. The Unicode spaces
+// (duckSpace) are among them. DuckDB turns them into spaces before parsing,
+// but it finds the quoted parts of the statement with a scanner of its own,
+// and that one loses track at the `$` closing a dollar-quoted string, in an
+// escape string and in a block comment. Whether such a character ends up as a
+// space or as part of a name cannot be told from here.
+
+// duckSpace reports the characters DuckDB replaces with a space before
+// parsing.
+func duckSpace(r rune) bool {
+	switch {
+	case r == '\u00a0', r >= '\u2000' && r <= '\u200b', r == '\u202f',
+		r == '\u205f', r == '\u2060', r == '\u3000', r == '\ufeff':
+		return true
+	}
+	return false
+}
+
+func isSpace(r rune) bool {
+	return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\f'
+}
+
+func isDigit(r rune) bool { return r >= '0' && r <= '9' }
+
+// isIdentStart follows DuckDB for ASCII. Above ASCII DuckDB takes any byte;
+// here letters, digits and combining marks are names and the rest is refused.
+func isIdentStart(r rune) bool {
+	if r < 0x80 {
+		return r == '_' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+	}
+	return !duckSpace(r) && (unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r))
+}
+
+func isIdentPart(r rune) bool {
+	return isIdentStart(r) || isDigit(r) || r == '$'
+}
+
+// foldIdent gives the form names are compared in. Lower then upper maps the
+// characters that only one direction folds to ASCII (K, ſ, ı, İ) to their
+// ASCII letter, so a name cannot differ from a blocked one by such a character
+// alone.
+func foldIdent(s string) string {
+	return strings.ToUpper(strings.ToLower(s))
+}
+
+// quotedEnd returns the index just after the quoted text opening at
+// runes[i]. A doubled quote is part of the text, and with backslash set so is
+// a backslash with the character after it. Unclosed text runs to the end and
+// closed is false.
+func quotedEnd(runes []rune, i int, backslash bool) (end int, closed bool) {
+	quote := runes[i]
+	n := len(runes)
+	i++
+	for i < n {
+		switch {
+		case backslash && runes[i] == '\\':
+			i += 2
+		case runes[i] == quote:
+			if i+1 < n && runes[i+1] == quote {
+				i += 2
+				continue
+			}
+			return i + 1, true
+		default:
+			i++
+		}
+	}
+	return n, false
+}
+
+// blockCommentEnd returns the index just after the block comment opening at
+// runes[i]. Block comments nest. An unclosed one runs to the end and closed
+// is false.
+func blockCommentEnd(runes []rune, i int) (end int, closed bool) {
+	n := len(runes)
+	depth := 0
+	for i+1 < n {
+		switch {
+		case runes[i] == '/' && runes[i+1] == '*':
+			depth++
+			i += 2
+		case runes[i] == '*' && runes[i+1] == '/':
+			depth--
+			i += 2
+			if depth == 0 {
+				return i, true
+			}
+		default:
+			i++
+		}
+	}
+	return n, false
+}
+
+// continuedQuote reports whether the string that closed just before
+// runes[i] goes on: SQL joins `'a'` and `'b'` when only whitespace with a
+// line break lies between them, and line comments count as whitespace there.
+// It returns the index of the quote that opens the next part and whether a
+// comment was passed.
+func continuedQuote(runes []rune, i int) (next int, comment, ok bool) {
+	n := len(runes)
+	lineComment := func() bool {
+		if i+1 < n && runes[i] == '-' && runes[i+1] == '-' {
+			for i < n && runes[i] != '\n' && runes[i] != '\r' {
+				i++
+			}
+			return true
+		}
+		return false
+	}
+	// Up to the line break: blanks and comments.
+	for i < n {
+		if runes[i] == ' ' || runes[i] == '\t' || runes[i] == '\f' {
+			i++
+			continue
+		}
+		if lineComment() {
+			comment = true
+			continue
+		}
+		break
+	}
+	if i >= n || (runes[i] != '\n' && runes[i] != '\r') {
+		return 0, false, false
+	}
+	// After it: any whitespace, and comments that end with a line break.
+	for i < n {
+		if isSpace(runes[i]) {
+			i++
+			continue
+		}
+		if lineComment() {
+			comment = true
+			if i >= n {
+				return 0, false, false
+			}
+			continue
+		}
+		break
+	}
+	if i < n && runes[i] == '\'' {
+		return i, comment, true
+	}
+	return 0, false, false
+}
+
+// digitsEnd returns the index just after the digits starting at runes[i].
+// One underscore may stand between two digits.
+func digitsEnd(runes []rune, i int) int {
+	n := len(runes)
+	for i < n && isDigit(runes[i]) {
+		i++
+		if i+1 < n && runes[i] == '_' && isDigit(runes[i+1]) {
+			i++
+		}
+	}
+	return i
+}
+
+// numberEnd returns the index just after the number starting at runes[i].
+func numberEnd(runes []rune, i int) int {
+	n := len(runes)
+	i = digitsEnd(runes, i)
+	if i < n && runes[i] == '.' && !(i+1 < n && runes[i+1] == '.') {
+		i = digitsEnd(runes, i+1)
+	}
+	if i < n && (runes[i] == 'e' || runes[i] == 'E') {
+		j := i + 1
+		if j < n && (runes[j] == '+' || runes[j] == '-') {
+			j++
+		}
+		if j < n && isDigit(runes[j]) {
+			i = digitsEnd(runes, j)
+		}
+	}
+	return i
+}
+
+// Values of a tkInvalid token that stands for more than one character.
+const (
+	invalidText      = "invalid text"
+	unterminatedText = "unterminated"
+)
+
 // tokenize splits SQL into tokens, correctly handling string literals so that
 // keywords inside strings are not flagged. Comments are stripped.
 func tokenize(sql string) []token {
-	var tokens []token
+	tokens, _ := lex(sql)
+	return tokens
+}
+
+// lex returns the tokens of sql and whether it holds a comment.
+func lex(sql string) (tokens []token, comment bool) {
+	// DuckDB takes the statement as a C string, so it stops at a NUL, and it
+	// refuses text that is not UTF-8.
+	if !utf8.ValidString(sql) || strings.ContainsRune(sql, 0) {
+		tokens = append(tokens, token{kind: tkInvalid, value: invalidText})
+	}
+
 	i := 0
 	runes := []rune(sql)
 	n := len(runes)
 
+	add := func(kind tokenKind, start, end int) {
+		tokens = append(tokens, token{kind: kind, value: string(runes[start:end]), pos: start})
+	}
+	// A string, quoted name or comment without its end takes in whatever
+	// follows. In a fragment that is put into a larger statement, that is
+	// the rest of the statement.
+	unclosed := func(closed bool, at int) {
+		if !closed {
+			tokens = append(tokens, token{kind: tkInvalid, value: unterminatedText, pos: at})
+		}
+	}
+
 	for i < n {
 		ch := runes[i]
 
-		// Skip whitespace
-		if unicode.IsSpace(ch) {
+		if isSpace(ch) {
 			i++
 			continue
 		}
 
-		// Line comment: -- ...
+		// Line comment: -- up to the end of the line
 		if ch == '-' && i+1 < n && runes[i+1] == '-' {
-			for i < n && runes[i] != '\n' {
+			comment = true
+			for i < n && runes[i] != '\n' && runes[i] != '\r' {
 				i++
 			}
 			continue
 		}
 
-		// Block comment: /* ... */
+		// Block comment: /* ... */, which may hold further block comments
 		if ch == '/' && i+1 < n && runes[i+1] == '*' {
-			i += 2
-			for i+1 < n {
-				if runes[i] == '*' && runes[i+1] == '/' {
-					i += 2
-					break
-				}
-				i++
-			}
+			comment = true
+			end, closed := blockCommentEnd(runes, i)
+			unclosed(closed, i)
+			i = end
 			continue
 		}
 
 		// Single-quoted string literal
 		if ch == '\'' {
-			start := i
-			i++ // skip opening quote
-			for i < n {
-				if runes[i] == '\'' {
-					if i+1 < n && runes[i+1] == '\'' {
-						i += 2 // escaped quote ''
-						continue
-					}
-					i++ // closing quote
-					break
-				}
-				i++
-			}
-			tokens = append(tokens, token{kind: tkString, value: string(runes[start:i])})
+			end, closed := quotedEnd(runes, i, false)
+			add(tkString, i, end)
+			unclosed(closed, i)
+			i = end
 			continue
 		}
 
 		// Double-quoted identifier
 		if ch == '"' {
-			start := i
-			i++ // skip opening quote
-			innerStart := i
-			for i < n {
-				if runes[i] == '"' {
-					// Escaped double quote inside identifier: ""
-					if i+1 < n && runes[i+1] == '"' {
-						i += 2
-						continue
-					}
-					// Unescaped closing quote
-					break
-				}
-				i++
+			end, closed := quotedEnd(runes, i, false)
+			innerEnd := end
+			if closed {
+				innerEnd = end - 1
 			}
-			inner := string(runes[innerStart:i])
-			if i < n && runes[i] == '"' {
-				i++ // closing "
-			}
-			val := string(runes[start:i])
-			tokens = append(tokens, token{kind: tkIdent, value: val, upper: strings.ToUpper(inner)})
+			tokens = append(tokens, token{
+				kind: tkIdent, value: string(runes[i:end]), pos: i,
+				upper: foldIdent(string(runes[i+1 : innerEnd])),
+			})
+			unclosed(closed, i)
+			i = end
 			continue
 		}
 
 		// Number
-		if unicode.IsDigit(ch) || (ch == '.' && i+1 < n && unicode.IsDigit(runes[i+1])) {
-			start := i
-			for i < n && (unicode.IsDigit(runes[i]) || runes[i] == '.' || runes[i] == 'e' || runes[i] == 'E' || runes[i] == '+' || runes[i] == '-') {
-				// Handle 'e' and 'E' only if preceded by digit
-				if (runes[i] == 'e' || runes[i] == 'E') && i > start && unicode.IsDigit(runes[i-1]) {
-					i++
-					continue
-				}
-				if (runes[i] == '+' || runes[i] == '-') && i > start && (runes[i-1] == 'e' || runes[i-1] == 'E') {
-					i++
-					continue
-				}
-				if unicode.IsDigit(runes[i]) || runes[i] == '.' {
-					i++
-					continue
-				}
-				break
-			}
-			tokens = append(tokens, token{kind: tkNumber, value: string(runes[start:i])})
+		if isDigit(ch) || (ch == '.' && i+1 < n && isDigit(runes[i+1])) {
+			end := numberEnd(runes, i)
+			add(tkNumber, i, end)
+			i = end
 			continue
 		}
 
 		// Dollar-quoted string: $$...$$ or $tag$...$tag$.
-		// $1 stays a parameter (operator + number), not a string.
+		// $1 and $name stay parameters.
 		if ch == '$' {
-			if end, ok := tryDollarString(runes, i); ok {
-				tokens = append(tokens, token{kind: tkString, value: string(runes[i:end])})
+			if end, closed, ok := tryDollarString(runes, i); ok {
+				add(tkString, i, end)
+				unclosed(closed, i)
+				i = end
+				continue
+			}
+			if i+1 < n && (isDigit(runes[i+1]) || isIdentStart(runes[i+1])) {
+				end := i + 1
+				if isDigit(runes[end]) {
+					for end < n && isDigit(runes[end]) {
+						end++
+					}
+				} else {
+					for end < n && isIdentPart(runes[end]) && runes[end] != '$' {
+						end++
+					}
+				}
+				add(tkOp, i, end)
 				i = end
 				continue
 			}
 		}
 
 		// Identifier or keyword
-		if unicode.IsLetter(ch) || ch == '_' {
+		if isIdentStart(ch) {
 			start := i
-			for i < n && (unicode.IsLetter(runes[i]) || unicode.IsDigit(runes[i]) || runes[i] == '_') {
+			for i < n && isIdentPart(runes[i]) {
 				i++
 			}
 			val := string(runes[start:i])
-			tokens = append(tokens, token{kind: tkIdent, value: val, upper: strings.ToUpper(val)})
+			tokens = append(tokens, token{kind: tkIdent, value: val, upper: foldIdent(val), pos: start})
+			// e'...' is an escape string: a backslash keeps the next
+			// character, a quote included, inside it. A part joined to
+			// it on a later line is read the same way.
+			if (val == "e" || val == "E") && i < n && runes[i] == '\'' {
+				end, closed := quotedEnd(runes, i, true)
+				for closed {
+					next, passed, ok := continuedQuote(runes, end)
+					if !ok {
+						break
+					}
+					comment = comment || passed
+					end, closed = quotedEnd(runes, next, true)
+				}
+				add(tkString, i, end)
+				unclosed(closed, i)
+				i = end
+			}
 			continue
 		}
 
 		// Special single characters
 		switch ch {
 		case ';':
-			tokens = append(tokens, token{kind: tkSemi, value: ";"})
+			add(tkSemi, i, i+1)
 			i++
 		case '(':
-			tokens = append(tokens, token{kind: tkLParen, value: "("})
+			add(tkLParen, i, i+1)
 			i++
 		case ')':
-			tokens = append(tokens, token{kind: tkRParen, value: ")"})
+			add(tkRParen, i, i+1)
 			i++
 		case ',':
-			tokens = append(tokens, token{kind: tkComma, value: ","})
+			add(tkComma, i, i+1)
 			i++
 		case '.':
-			tokens = append(tokens, token{kind: tkDot, value: "."})
+			add(tkDot, i, i+1)
 			i++
 		case '*':
-			tokens = append(tokens, token{kind: tkStar, value: "*"})
+			add(tkStar, i, i+1)
 			i++
 		default:
+			if ch < 0x20 || ch >= 0x7f {
+				add(tkInvalid, i, i+1)
+				i++
+				continue
+			}
 			// Operators and other punctuation: consume multi-char ops
 			start := i
 			i++
@@ -192,46 +420,70 @@ func tokenize(sql string) []token {
 					i++
 				}
 			}
-			tokens = append(tokens, token{kind: tkOp, value: string(runes[start:i])})
+			add(tkOp, start, i)
 		}
 	}
 
-	return tokens
+	return tokens, comment
+}
+
+// invalidToken returns the first token that has no place in SQL.
+func invalidToken(tokens []token) (token, bool) {
+	for _, tok := range tokens {
+		if tok.kind == tkInvalid {
+			return tok, true
+		}
+	}
+	return token{}, false
+}
+
+func invalidTokenError(tok token) error {
+	switch tok.value {
+	case invalidText:
+		return fmt.Errorf("the query is not valid UTF-8 or holds a NUL character")
+	case unterminatedText:
+		return fmt.Errorf("a string, quoted name or comment has no end")
+	}
+	return fmt.Errorf("character %U is only allowed inside quotes", []rune(tok.value)[0])
 }
 
 // tryDollarString reports whether runes[i] opens a dollar-quoted string and,
 // when it does, the index just after the closing delimiter. An unclosed quote
-// consumes the rest of the input so its contents are not tokenized as SQL.
-func tryDollarString(runes []rune, i int) (int, bool) {
+// consumes the rest of the input so its contents are not tokenized as SQL,
+// and closed is false.
+func tryDollarString(runes []rune, i int) (end int, closed, ok bool) {
 	n := len(runes)
 	if i >= n || runes[i] != '$' {
-		return i, false
+		return i, false, false
 	}
 	j := i + 1
 	if j < n && runes[j] == '$' {
-		return closeDollarString(runes, j+1, "$$"), true
+		end, closed = closeDollarString(runes, j+1, runes[i:j+1])
+		return end, closed, true
 	}
-	if j >= n || (!unicode.IsLetter(runes[j]) && runes[j] != '_') {
-		return i, false
+	if j >= n || !isIdentStart(runes[j]) {
+		return i, false, false
 	}
 	k := j
-	for k < n && (unicode.IsLetter(runes[k]) || unicode.IsDigit(runes[k]) || runes[k] == '_') {
+	for k < n && isIdentPart(runes[k]) && runes[k] != '$' {
 		k++
 	}
 	if k >= n || runes[k] != '$' {
-		return i, false
+		return i, false, false
 	}
-	tag := string(runes[j:k])
-	return closeDollarString(runes, k+1, "$"+tag+"$"), true
+	end, closed = closeDollarString(runes, k+1, runes[i:k+1])
+	return end, closed, true
 }
 
-func closeDollarString(runes []rune, bodyStart int, closer string) int {
-	rest := string(runes[bodyStart:])
-	idx := strings.Index(rest, closer)
-	if idx < 0 {
-		return len(runes)
+// closeDollarString returns the index just after the first closer at or after
+// bodyStart. Without one it returns the length of runes and false.
+func closeDollarString(runes []rune, bodyStart int, closer []rune) (end int, closed bool) {
+	for i := bodyStart; i+len(closer) <= len(runes); i++ {
+		if slices.Equal(runes[i:i+len(closer)], closer) {
+			return i + len(closer), true
+		}
 	}
-	return bodyStart + idx + len(closer)
+	return len(runes), false
 }
 
 // ---- Blocked keyword sets --------------------------------------------------
@@ -609,6 +861,10 @@ func tokensForValidation(sql string) ([]token, error) {
 // rejectSQLHazards applies the GHSA-rm5w-rqr7-2h54 checks shared by read and write SQL.
 // skipDML lists keywords that may appear (the write path allows INSERT itself).
 func rejectSQLHazards(tokens []token, skipDML map[string]bool) error {
+	if tok, ok := invalidToken(tokens); ok {
+		return invalidTokenError(tok)
+	}
+
 	for _, tok := range tokens {
 		if tok.kind == tkSemi {
 			return fmt.Errorf("semicolons are not allowed (prevents multi-statement injection)")
@@ -949,6 +1205,9 @@ func ValidateExpression(expr string, exprType ExprType) error {
 	if len(tokens) == 0 {
 		return nil
 	}
+	if tok, ok := invalidToken(tokens); ok {
+		return fmt.Errorf("%v (%s expression)", invalidTokenError(tok), exprTypeName(exprType))
+	}
 
 	// 1. No semicolons
 	for _, tok := range tokens {
@@ -1096,70 +1355,15 @@ func EnsureLimit(sql string, max int) string {
 // A naive strings.Contains would false-positive on legitimate data like
 // session_ids with "--" in them when interpolated into string values.
 func ContainsUnsafeComment(sql string) bool {
-	runes := []rune(sql)
-	n := len(runes)
-	i := 0
-	for i < n {
-		ch := runes[i]
-
-		// Skip single-quoted string literals (including '' escape)
-		if ch == '\'' {
-			i++
-			for i < n {
-				if runes[i] == '\'' {
-					if i+1 < n && runes[i+1] == '\'' {
-						i += 2 // escaped quote ''
-						continue
-					}
-					i++ // closing quote
-					break
-				}
-				i++
-			}
-			continue
-		}
-
-		// Skip dollar-quoted strings so "--" / "/*" inside them are data.
-		if ch == '$' {
-			if end, ok := tryDollarString(runes, i); ok {
-				i = end
-				continue
-			}
-		}
-
-		// Skip double-quoted identifiers (including "" escape)
-		if ch == '"' {
-			i++
-			for i < n {
-				if runes[i] == '"' {
-					if i+1 < n && runes[i+1] == '"' {
-						i += 2 // escaped double quote ""
-						continue
-					}
-					i++ // closing quote
-					break
-				}
-				i++
-			}
-			continue
-		}
-
-		// Line comment: --
-		if ch == '-' && i+1 < n && runes[i+1] == '-' {
+	tokens, comment := lex(sql)
+	if comment {
+		return true
+	}
+	// A closing */ standing alone is unsafe too.
+	for i := 0; i+1 < len(tokens); i++ {
+		if tokens[i].kind == tkStar && tokens[i+1].value == "/" && tokens[i+1].pos == tokens[i].pos+1 {
 			return true
 		}
-
-		// Block comment: /*
-		if ch == '/' && i+1 < n && runes[i+1] == '*' {
-			return true
-		}
-
-		// Closing block comment: */ (standing alone is unsafe)
-		if ch == '*' && i+1 < n && runes[i+1] == '/' {
-			return true
-		}
-
-		i++
 	}
 	return false
 }
@@ -1204,6 +1408,9 @@ func ContainsForbiddenIdentifier(sql string, forbidden map[string]bool) bool {
 		return false
 	}
 	for _, tok := range tokenize(sql) {
+		if tok.kind == tkInvalid {
+			return true
+		}
 		if tok.kind != tkIdent {
 			continue
 		}
