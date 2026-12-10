@@ -42,8 +42,8 @@ type HTTPServer struct {
 	hepInput    *HEPInput
 	server      *fasthttp.Server
 	stopped     uint32
-	recvHTTP    ingestReceiveMetrics
-	recvWS      ingestReceiveMetrics
+	recvHTTP    *ingestReceiveMetrics
+	recvWS      *ingestReceiveMetrics
 }
 
 // NewHTTPServer creates a new HTTP server for HEP packet reception
@@ -139,7 +139,7 @@ func (hs *HTTPServer) handleHEPPacket(ctx *fasthttp.RequestCtx) {
 	} else {
 		logger.Debug("HTTP: received protobuf packet", "size", len(body))
 	}
-	handleIngestPOST(hs.hepInput, ctx, "http", &hs.recvHTTP)
+	handleIngestPOST(hs.hepInput, ctx, "http", hs.recvHTTP)
 }
 
 // handleHEPBinary handles HEP packets in binary format
@@ -149,7 +149,7 @@ func (hs *HTTPServer) handleHEPBinary(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	handleIngestPOST(hs.hepInput, ctx, "http", &hs.recvHTTP)
+	handleIngestPOST(hs.hepInput, ctx, "http", hs.recvHTTP)
 }
 
 // handleHEPProtobuf handles HEP packets in protobuf format
@@ -159,7 +159,7 @@ func (hs *HTTPServer) handleHEPProtobuf(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	handleIngestPOST(hs.hepInput, ctx, "http", &hs.recvHTTP)
+	handleIngestPOST(hs.hepInput, ctx, "http", hs.recvHTTP)
 }
 
 // handleWebSocket handles WebSocket connections for HEP packet reception
@@ -221,7 +221,7 @@ func (hs *HTTPServer) handleWebSocket(ctx *fasthttp.RequestCtx) {
 				}
 
 				packet := copyPacketToPool(hs.hepInput, message)
-				if !enqueueHTTPPacket(hs.hepInput, "websocket", packet, &hs.recvWS) {
+				if !enqueueHTTPPacket(hs.hepInput, "websocket", packet, hs.recvWS) {
 					break
 				}
 			}
