@@ -31,6 +31,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { newModalKey } from '@/lib/modalKey'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
+import { toCsv } from '@/lib/csv'
 import { displayDstIp, displaySrcIp } from '@/lib/ipAliasDisplay'
 import { useDashboard, useWidgetSearch } from '../context/DashboardContext'
 import { resolveTimeRange, timeRangeLogicalKey } from '../utils/resolveTimeRange'
@@ -541,21 +542,17 @@ export default function ResultsPanel({ widgetId, config: _config }) {
   const exportCsv = () => {
     if (!filteredRows.length) return
     const cols = columns.filter((c) => c !== '_actions')
-    const lines = [
-      cols.join(','),
-      ...filteredRows.map((row) =>
-        cols
-          .map((col) => {
-            let v = row[col]
-            if (col === 'src_ip') v = displaySrcIp(row)
-            else if (col === 'dst_ip') v = displayDstIp(row)
-            const s = v == null ? '' : String(v).replaceAll('"', '""')
-            return `"${s}"`
-          })
-          .join(','),
+    const csv = toCsv(
+      cols,
+      filteredRows.map((row) =>
+        cols.map((col) => {
+          if (col === 'src_ip') return displaySrcIp(row)
+          if (col === 'dst_ip') return displayDstIp(row)
+          return row[col]
+        }),
       ),
-    ]
-    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' })
+    )
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
