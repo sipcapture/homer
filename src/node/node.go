@@ -1357,24 +1357,16 @@ func (n *Node) handleQuery(w http.ResponseWriter, r *http.Request) {
 
 	db := n.queryDB()
 
+	// /query reads. The validator accepts only statements that return rows,
+	// and the rewrite keeps them such. This path used to pass anything else
+	// to Exec; a statement that gets here now is refused, so a gap in the
+	// validator does not become a write. Writes of the coordinator go to
+	// POST /exec.
 	if !shouldUseSQLQuery(rewrittenSQL) {
-		res, err := db.ExecContext(r.Context(), rewrittenSQL)
-		if err != nil {
-			err = ducklake.RedactError(err)
-			logger.Error("Node: Exec failed", "sql", req.SQL, "rewritten", rewrittenSQL, "error", err)
-			writeJSON(w, http.StatusOK, QueryResponse{
-				Success: false,
-				Error:   err.Error(),
-			})
-			return
-		}
-		nAff, _ := res.RowsAffected()
-		logger.Info("Node: handleQuery exec OK", "rows_affected", nAff)
-		logger.Debug("Node: handleQuery exec OK", "sql", req.SQL, "rows_affected", nAff)
-		writeJSON(w, http.StatusOK, QueryResponse{
-			Success: true,
-			Data:    []map[string]interface{}{},
-			Count:   0,
+		logger.Error("Node: handleQuery refused a statement that returns no rows", "sql_chars", len(req.SQL))
+		writeJSON(w, http.StatusBadRequest, QueryResponse{
+			Success: false,
+			Error:   "SQL validation failed: /query runs only statements that return rows",
 		})
 		return
 	}
