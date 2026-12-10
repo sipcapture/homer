@@ -136,7 +136,7 @@ func New(cfg *config.NodeConfig) (*Node, error) {
 	}
 
 	// Create gRPC server with airport options
-	opts := airport.ServerOptions(airportConfig)
+	opts := append(fsqlauth.RecoverOptions(), airport.ServerOptions(airportConfig)...)
 	grpcServer := grpc.NewServer(opts...)
 
 	// Register airport Flight service
