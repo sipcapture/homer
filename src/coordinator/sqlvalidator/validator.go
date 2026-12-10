@@ -1336,6 +1336,68 @@ func HasLimitToken(sql string) bool {
 	return false
 }
 
+// plainExpressionFunctions are the functions an account without the right to
+// send raw SQL may call in the select, group_by and order_by of a search:
+// aggregates, and the conversions a chart or a grouped list needs. None of
+// them makes a value much larger than its arguments.
+var plainExpressionFunctions = map[string]bool{
+	"COUNT": true, "SUM": true, "AVG": true, "MIN": true, "MAX": true,
+	"ANY_VALUE": true, "FIRST": true, "LAST": true, "MEDIAN": true,
+	"APPROX_COUNT_DISTINCT": true, "STDDEV": true, "QUANTILE_CONT": true,
+	"ROUND": true, "FLOOR": true, "CEIL": true, "ABS": true,
+	"COALESCE": true, "NULLIF": true, "CAST": true, "TRY_CAST": true,
+	"LOWER": true, "UPPER": true, "TRIM": true, "LENGTH": true,
+	"SUBSTR": true, "SUBSTRING": true, "SPLIT_PART": true,
+	"DATE_TRUNC": true, "TIME_BUCKET": true, "DATE_PART": true, "EXTRACT": true,
+	"EPOCH": true, "EPOCH_MS": true, "EPOCH_NS": true, "TO_TIMESTAMP": true,
+	"STRFTIME": true, "JSON_EXTRACT": true, "JSON_EXTRACT_STRING": true,
+}
+
+// ValidatePlainExpression is ValidateExpression for an account that may not
+// send raw SQL. On top of it, a function call must be one of
+// plainExpressionFunctions, and the expression holds no subquery and no list
+// or struct literal. ValidateExpression accepts any function the block list
+// does not name, and that list cannot name every function that builds a large
+// value (repeat, lpad, range as a list, ...).
+func ValidatePlainExpression(expr string, exprType ExprType) error {
+	if err := ValidateExpression(expr, exprType); err != nil {
+		return err
+	}
+	tokens := tokenize(expr)
+	for i, tok := range tokens {
+		switch tok.kind {
+		case tkIdent:
+			if isQuotedIdent(tok) {
+				// A quoted name is a call too when a bracket follows.
+				if i+1 < len(tokens) && tokens[i+1].kind == tkLParen {
+					return fmt.Errorf("function %s is not available in %s expression", tok.value, exprTypeName(exprType))
+				}
+				continue
+			}
+			switch tok.upper {
+			case "SELECT", "FROM", "WITH", "LAMBDA":
+				return fmt.Errorf("%s is not available in %s expression", tok.value, exprTypeName(exprType))
+			}
+			if i+1 < len(tokens) && tokens[i+1].kind == tkLParen && !plainExpressionFunctions[tok.upper] && !plainExpressionKeywords[tok.upper] {
+				return fmt.Errorf("function %q is not available in %s expression (raw SQL is for administrators)", tok.value, exprTypeName(exprType))
+			}
+		case tkOp:
+			if strings.ContainsAny(tok.value, "[]{}") || strings.Contains(tok.value, "->") {
+				return fmt.Errorf("%q is not available in %s expression", tok.value, exprTypeName(exprType))
+			}
+		}
+	}
+	return nil
+}
+
+// plainExpressionKeywords may stand before a bracket without being a call.
+var plainExpressionKeywords = map[string]bool{
+	"AND": true, "OR": true, "NOT": true, "IN": true, "AS": true, "BY": true,
+	"WHEN": true, "THEN": true, "ELSE": true, "CASE": true, "DISTINCT": true,
+	"FILTER": true, "WHERE": true, "OVER": true, "IS": true, "LIKE": true, "ILIKE": true,
+	"BETWEEN": true, "ASC": true, "DESC": true,
+}
+
 // EnsureLimit appends "LIMIT max" when the query is SELECT/WITH and has no
 // real LIMIT clause. Non-limitable statements (SHOW, PRAGMA, …) are unchanged.
 func EnsureLimit(sql string, max int) string {

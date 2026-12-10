@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { apiErrorText } from '../../lib/apiError'
 import { useDashboard } from '../context/DashboardContext'
 import { resolveTimeRange } from '../utils/resolveTimeRange'
 import uPlot from 'uplot'
@@ -470,8 +471,7 @@ export default function DataChartPanel({ widgetId, config, onConfigChange }: Dat
         body: JSON.stringify({ sql: finalSql, limit: 50000 }),
       })
       if (!res.ok) {
-        const msg = await res.text()
-        throw new Error(msg || `HTTP ${res.status}`)
+        throw new Error(apiErrorText(res.status, await res.text()))
       }
       const data = await res.json()
       const items: Record<string, unknown>[] = data?.data?.items ?? []

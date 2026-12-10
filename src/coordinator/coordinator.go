@@ -257,6 +257,7 @@ func (c *Coordinator) setupRoutes() {
 	authTokenSvc := services.NewAuthTokenService(c.settingsDB)
 	mapSvc := services.NewMappingService(c.settingsDB)
 	searchHandler := handlers.NewSearchHandler(c.flightService, aliasSvc, &c.config.MCP, shareExportSvc, viewTokenSvc, c.config.TransactionViewMaxOpens, mapSvc, c.config.LakeTopNStrategy, c.config.LakeChunkSec)
+	searchHandler.SetRawSQLAccess(c.config.RawSQL)
 	searchHandler.SetLazyPayloadHydration(c.config.LazyPayload)
 	searchHandler.SetDecoderShark(c.config.DecoderShark)
 	if c.correlation != nil {
@@ -308,6 +309,7 @@ func (c *Coordinator) setupRoutes() {
 	modulesHandler := handlers.NewModulesHandler()
 	modulesHandler.SetWidgetControl(widgetControl)
 	statisticsHandler := handlers.NewStatisticsHandler(c.flightService)
+	statisticsHandler.SetRawSQLAccess(c.config.RawSQL)
 	// LineProtoHandler exposes read-only discovery for the dynamic LP
 	// tables created by the line-protocol receiver. The receiver and
 	// the coordinator can run on different processes; the handler uses

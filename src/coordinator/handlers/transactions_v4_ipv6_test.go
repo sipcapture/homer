@@ -46,7 +46,7 @@ func TestBuildMCPRawSQL_IPv6FilterMatchesBothForms(t *testing.T) {
 
 func TestBuildSimpleSearchSQL_IPv6FilterMatchesBothForms(t *testing.T) {
 	h := &SearchHandler{flightService: services.NewFlightService(nil, 0, false)}
-	sql, err := h.buildSimpleSearchSQL(&SimpleSearchRequest{SrcIP: "2001:0db8:0000:0000:0000:0000:0000:0010", DstIP: "10.0.0.2"})
+	sql, err := h.buildSimpleSearchSQL(&SimpleSearchRequest{SrcIP: "2001:0db8:0000:0000:0000:0000:0000:0010", DstIP: "10.0.0.2"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

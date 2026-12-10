@@ -19,6 +19,14 @@ import (
 
 type StatisticsHandler struct {
 	flightService *services.FlightService
+	// rawSQL is coordinator.raw_sql. The zero value keeps raw SQL to
+	// administrators.
+	rawSQL rawSQLAccess
+}
+
+// SetRawSQLAccess applies coordinator.raw_sql ("admin" or "all").
+func (h *StatisticsHandler) SetRawSQLAccess(setting string) {
+	h.rawSQL = newRawSQLAccess(setting)
 }
 
 func NewStatisticsHandler(fs *services.FlightService) *StatisticsHandler {
@@ -76,6 +84,10 @@ func (h *StatisticsHandler) V4StatisticsQuery(c echo.Context) error {
 	var req StatisticQueryRequestV4
 	if err := c.Bind(&req); err != nil {
 		return writeError(c, http.StatusBadRequest, "Bad Request", "Invalid request body")
+	}
+
+	if refused, err := h.rawSQL.refuse(c); refused {
+		return err
 	}
 
 	if len(req.Param.Query) == 0 {

@@ -251,6 +251,10 @@ type LogListResponseV4 struct {
 }
 
 type SearchObjectV4 struct {
+	// rawSQL is set by the handler when the caller may send raw SQL. Without
+	// it the select, group_by and order_by take a short list of functions.
+	rawSQL bool
+
 	Filter struct {
 		ProtoType     int      `json:"proto_type"`
 		EventType     string   `json:"event_type"`
@@ -612,7 +616,8 @@ func (h *SearchHandler) V4TransactionsList(c echo.Context) error {
 	}
 	req.Limit = limit
 
-	sql, err := h.buildSimpleSearchSQL(&req)
+	// The list is built from query parameters and carries no SQL of the caller.
+	sql, err := h.buildSimpleSearchSQL(&req, false)
 	if err != nil {
 		return writeError(c, http.StatusBadRequest, "Bad Request", err.Error())
 	}
@@ -1106,6 +1111,7 @@ func (h *SearchHandler) V4TransactionsSearch(c echo.Context) error {
 	if err := c.Bind(&req); err != nil {
 		return writeError(c, http.StatusBadRequest, "Bad Request", "Invalid request body")
 	}
+	req.rawSQL = h.rawSQL.allowed(c)
 
 	virtualRules := h.loadVirtualRulesForReq(c.Request().Context(), &req)
 
@@ -2256,6 +2262,10 @@ func (h *SearchHandler) V4RawQuery(c echo.Context) error {
 		return writeError(c, http.StatusBadRequest, "Bad Request", "sql field is required")
 	}
 
+	if refused, err := h.rawSQL.refuse(c); refused {
+		return err
+	}
+
 	// Auto-qualify bare HEP table names with the lake catalog prefix.
 	// e.g. "hep_proto_1_call" → "homer_lake.main.hep_proto_1_call"
 	sql = qualifyTableNames(sql, h.flightService.LakeName())
@@ -2452,8 +2462,16 @@ func (h *SearchHandler) runMCPAsSQL(c echo.Context, req *MCPQueryRequest) error 
 
 	parserMeta := &ParserMeta{Used: "regex", Requested: parserHint}
 
+	// SQL written by the model follows the text of the caller, so it is raw
+	// SQL of the caller. Without the right to send that, the rules build the
+	// query.
+	mayUseLLMSQL := h.rawSQL.allowed(c)
+	if parserHint == "llm" && !mayUseLLMSQL {
+		return writeError(c, http.StatusForbidden, "Forbidden", rawSQLForbidden)
+	}
+
 	sql := ""
-	if parserHint != "regex" {
+	if parserHint != "regex" && mayUseLLMSQL {
 		llmSQL, llmRes := h.tryLLMSQL(c.Request().Context(), req.QueryText, sqlReq.Param.Limit)
 		switch {
 		case llmRes.Used && strings.TrimSpace(llmSQL) != "":
@@ -3222,7 +3240,7 @@ func buildSearchSQLV4WithOpts(lakeName string, req *SearchObjectV4, virtualRules
 	// Validate and use custom SELECT columns/aggregations or default to SELECT *
 	selectClause := "*"
 	if strings.TrimSpace(req.Param.Select) != "" {
-		if err := sqlvalidator.ValidateExpression(req.Param.Select, sqlvalidator.ExprSelect); err != nil {
+		if err := validateSearchExpression(req, req.Param.Select, sqlvalidator.ExprSelect); err != nil {
 			return "", fmt.Errorf("invalid select: %w", err)
 		}
 		selectClause = strings.TrimSpace(req.Param.Select)
@@ -3238,7 +3256,7 @@ func buildSearchSQLV4WithOpts(lakeName string, req *SearchObjectV4, virtualRules
 
 	// GROUP BY (for aggregation queries) -- validate
 	if strings.TrimSpace(req.Param.GroupBy) != "" {
-		if err := sqlvalidator.ValidateExpression(req.Param.GroupBy, sqlvalidator.ExprGroupBy); err != nil {
+		if err := validateSearchExpression(req, req.Param.GroupBy, sqlvalidator.ExprGroupBy); err != nil {
 			return "", fmt.Errorf("invalid group_by: %w", err)
 		}
 		sql += " GROUP BY " + strings.TrimSpace(req.Param.GroupBy)
@@ -3246,7 +3264,7 @@ func buildSearchSQLV4WithOpts(lakeName string, req *SearchObjectV4, virtualRules
 
 	// ORDER BY: use custom or default to timestamp DESC -- validate
 	if strings.TrimSpace(req.Param.OrderBy) != "" {
-		if err := sqlvalidator.ValidateExpression(req.Param.OrderBy, sqlvalidator.ExprOrderBy); err != nil {
+		if err := validateSearchExpression(req, req.Param.OrderBy, sqlvalidator.ExprOrderBy); err != nil {
 			return "", fmt.Errorf("invalid order_by: %w", err)
 		}
 		sql += " ORDER BY " + strings.TrimSpace(req.Param.OrderBy)
@@ -3341,7 +3359,7 @@ func buildOTLPSearchSQLV4(tableName string, protoType int, req *SearchObjectV4, 
 
 	selectClause := "*"
 	if strings.TrimSpace(req.Param.Select) != "" {
-		if err := sqlvalidator.ValidateExpression(req.Param.Select, sqlvalidator.ExprSelect); err != nil {
+		if err := validateSearchExpression(req, req.Param.Select, sqlvalidator.ExprSelect); err != nil {
 			return "", fmt.Errorf("invalid select: %w", err)
 		}
 		selectClause = strings.TrimSpace(req.Param.Select)
@@ -3352,13 +3370,13 @@ func buildOTLPSearchSQLV4(tableName string, protoType int, req *SearchObjectV4, 
 		sql += " WHERE " + strings.Join(conditions, " AND ")
 	}
 	if strings.TrimSpace(req.Param.GroupBy) != "" {
-		if err := sqlvalidator.ValidateExpression(req.Param.GroupBy, sqlvalidator.ExprGroupBy); err != nil {
+		if err := validateSearchExpression(req, req.Param.GroupBy, sqlvalidator.ExprGroupBy); err != nil {
 			return "", fmt.Errorf("invalid group_by: %w", err)
 		}
 		sql += " GROUP BY " + strings.TrimSpace(req.Param.GroupBy)
 	}
 	if strings.TrimSpace(req.Param.OrderBy) != "" {
-		if err := sqlvalidator.ValidateExpression(req.Param.OrderBy, sqlvalidator.ExprOrderBy); err != nil {
+		if err := validateSearchExpression(req, req.Param.OrderBy, sqlvalidator.ExprOrderBy); err != nil {
 			return "", fmt.Errorf("invalid order_by: %w", err)
 		}
 		sql += " ORDER BY " + strings.TrimSpace(req.Param.OrderBy)
@@ -3396,7 +3414,7 @@ func buildLPSearchSQLV4(tableName string, req *SearchObjectV4, opts searchSQLOpt
 
 	selectClause := "*"
 	if strings.TrimSpace(req.Param.Select) != "" {
-		if err := sqlvalidator.ValidateExpression(req.Param.Select, sqlvalidator.ExprSelect); err != nil {
+		if err := validateSearchExpression(req, req.Param.Select, sqlvalidator.ExprSelect); err != nil {
 			return "", fmt.Errorf("invalid select: %w", err)
 		}
 		selectClause = strings.TrimSpace(req.Param.Select)
@@ -3407,13 +3425,13 @@ func buildLPSearchSQLV4(tableName string, req *SearchObjectV4, opts searchSQLOpt
 		sql += " WHERE " + strings.Join(conditions, " AND ")
 	}
 	if strings.TrimSpace(req.Param.GroupBy) != "" {
-		if err := sqlvalidator.ValidateExpression(req.Param.GroupBy, sqlvalidator.ExprGroupBy); err != nil {
+		if err := validateSearchExpression(req, req.Param.GroupBy, sqlvalidator.ExprGroupBy); err != nil {
 			return "", fmt.Errorf("invalid group_by: %w", err)
 		}
 		sql += " GROUP BY " + strings.TrimSpace(req.Param.GroupBy)
 	}
 	if strings.TrimSpace(req.Param.OrderBy) != "" {
-		if err := sqlvalidator.ValidateExpression(req.Param.OrderBy, sqlvalidator.ExprOrderBy); err != nil {
+		if err := validateSearchExpression(req, req.Param.OrderBy, sqlvalidator.ExprOrderBy); err != nil {
 			return "", fmt.Errorf("invalid order_by: %w", err)
 		}
 		sql += " ORDER BY " + strings.TrimSpace(req.Param.OrderBy)

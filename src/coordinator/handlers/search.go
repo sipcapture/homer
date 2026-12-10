@@ -9,6 +9,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -57,6 +58,10 @@ type CorrelationResult struct {
 
 // SearchHandler handles search-related API endpoints
 type SearchHandler struct {
+	// rawSQL is coordinator.raw_sql. The zero value keeps raw SQL to
+	// administrators.
+	rawSQL rawSQLAccess
+
 	flightService *services.FlightService
 	aliasService  *services.AliasService
 	mcpConfig     *config.MCPConfig
@@ -89,6 +94,11 @@ type SearchHandler struct {
 
 // NewSearchHandler creates a new search handler.
 // aliasSvc may be nil; transaction rows will not get aliasSrc/aliasDst in that case.
+// SetRawSQLAccess applies coordinator.raw_sql ("admin" or "all").
+func (h *SearchHandler) SetRawSQLAccess(setting string) {
+	h.rawSQL = newRawSQLAccess(setting)
+}
+
 func NewSearchHandler(fs *services.FlightService, aliasSvc *services.AliasService, mcpCfg *config.MCPConfig, share *services.ShareExportService, viewTok *services.TransactionViewTokenService, transactionViewMaxOpens int, mappingSvc *services.MappingService, lakeTopNStrategy string, lakeChunkSec int) *SearchHandler {
 	if transactionViewMaxOpens <= 0 {
 		transactionViewMaxOpens = 3
@@ -163,8 +173,15 @@ func (h *SearchHandler) SearchCalls(c echo.Context) error {
 		})
 	}
 
+	if req.SQL != "" && !h.rawSQL.allowed(c) {
+		return c.JSON(http.StatusForbidden, map[string]interface{}{
+			"success": false,
+			"error":   rawSQLForbidden,
+		})
+	}
+
 	// Build SQL query
-	sql, err := h.buildSimpleSearchSQL(&req)
+	sql, err := h.buildSimpleSearchSQL(&req, h.rawSQL.allowed(c))
 	if err != nil {
 		return c.JSON(http.StatusBadRequest, map[string]interface{}{
 			"success": false,
@@ -193,9 +210,12 @@ func (h *SearchHandler) SearchCalls(c echo.Context) error {
 
 // buildSimpleSearchSQL builds SQL from simple UI request.
 // Returns the SQL string and an error if raw SQL validation fails.
-func (h *SearchHandler) buildSimpleSearchSQL(req *SimpleSearchRequest) (string, error) {
+func (h *SearchHandler) buildSimpleSearchSQL(req *SimpleSearchRequest, rawSQLAllowed bool) (string, error) {
 	// If raw SQL provided, validate it for safety
 	if req.SQL != "" {
+		if !rawSQLAllowed {
+			return "", errors.New(rawSQLForbidden)
+		}
 		if err := sqlvalidator.ValidateRawSQL(req.SQL); err != nil {
 			return "", fmt.Errorf("SQL validation failed: %w", err)
 		}
