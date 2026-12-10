@@ -53,9 +53,10 @@ func (m *Media) CodecByPayload(pt uint8) Codec {
 func Parse(data []byte) (*SessionDescription, error) {
 	sd := &SessionDescription{}
 	var cur *Media
-	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	// A lone CR ends a line too. Left inside a value, it would be copied into
+	// the answer, where a peer that reads CR as a line break sees a new line.
+	lines := strings.Split(strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(string(data)), "\n")
 	for _, line := range lines {
-		line = strings.TrimRight(line, "\r")
 		if len(line) < 2 || line[1] != '=' {
 			continue
 		}
