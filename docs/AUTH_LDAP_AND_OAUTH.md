@@ -81,7 +81,7 @@ Meaning (string or `{"type":"internal"}` without custom hash):
 - The loader treats **`"internal"`** (case-insensitive) or **`{"type":"internal"}`** as **built-in local auth** with default admin name **`admin`**.
 - On coordinator startup, if there is **no** row in `users` whose **`username`** equals the configured admin name (default `admin`), the coordinator **inserts** that admin once (`is_admin` / `is_active` true). If **`admin_password_hash`** is set (config or env), that hash is used; if empty, a **random password** is generated, stored as bcrypt, and logged once at startup.
 - If a row for that username **already** exists with a non-empty `password_hash`, bootstrap does not change the password (upgrade-safe). Empty `password_hash` on an existing row may be repaired from config hash or a new random password when hash is omitted.
-- After first login, operators should **change the password** (Settings → Users, or `PATCH /me`). Updates store a **bcrypt** hash. Further logins use the stored hash only.
+- After first login, operators should **change the password** (Settings → Users, or `PATCH /me` with `current_password`). Updates store a **bcrypt** hash. Further logins use the stored hash only.
 
 **Docker / explicit bootstrap:** `examples/docker/docker-compose.yaml` omits `HOMER_COORDINATOR_AUTH_ADMIN_PASSWORD_HASH`. Fresh installs get a random admin password in coordinator logs. Existing `users` rows with the historical **`sipcapture`** SHA-256 hash can still log in, then must change the password in the UI.
 

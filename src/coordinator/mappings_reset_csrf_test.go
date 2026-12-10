@@ -12,9 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/sipcapture/homer-core/src/config"
-	"github.com/sipcapture/homer-core/src/coordinator/handlers"
 	"github.com/sipcapture/homer-core/src/coordinator/services"
 )
 
@@ -56,14 +54,7 @@ func TestMappingsResetRejectsCookieCSRF(t *testing.T) {
 		t.Fatalf("mappings reset route: post=%v get=%v", post, get)
 	}
 
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, &handlers.JWTClaims{
-		Username: "admin",
-		Admin:    true,
-	})
-	signed, err := token.SignedString([]byte(secret))
-	if err != nil {
-		t.Fatal(err)
-	}
+	signed := newTestAdminSession(t, c, secret)
 
 	const guid = "custom-mapping-guid-csrf"
 	svc := services.NewMappingService(c.settingsDB)

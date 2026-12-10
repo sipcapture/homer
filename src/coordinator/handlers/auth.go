@@ -238,6 +238,9 @@ type JWTClaims struct {
 	AuthSource string `json:"auth_source,omitempty"`
 	// ExternalID is an immutable directory identifier. For LDAP it is the user DN.
 	ExternalID string `json:"external_id,omitempty"`
+	// SessionEpoch is users.session_epoch at the time the token was issued.
+	// The session ends when the account moves to another epoch.
+	SessionEpoch int64 `json:"sep,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -282,7 +285,7 @@ func (h *AuthHandler) Login(c echo.Context) error {
 
 	// Generate JWT token. The source is the backend that succeeded, including
 	// fallback, not the type the client asked for.
-	token, _, err := h.generateSessionToken(user.Username, user.IsAdmin, passwordhash.IsDisallowedDefaultHash(user.PasswordHash), user.AuthSource, user.ExternalID)
+	token, _, err := h.generateSessionToken(c.Request().Context(), user.Username, user.IsAdmin, passwordhash.IsDisallowedDefaultHash(user.PasswordHash), user.AuthSource, user.ExternalID)
 	if err != nil {
 		return c.JSON(http.StatusInternalServerError, map[string]interface{}{
 			"error": "Failed to generate token",
@@ -393,6 +396,13 @@ func (h *AuthHandler) JWTMiddleware() echo.MiddlewareFunc {
 					return c.JSON(http.StatusUnauthorized, map[string]interface{}{"error": "Token revoked"})
 				}
 			}
+			ended, err := h.sessionAccountEnded(c, claims)
+			if err != nil {
+				return c.JSON(http.StatusServiceUnavailable, map[string]interface{}{"error": "Account lookup unavailable"})
+			}
+			if ended {
+				return c.JSON(http.StatusUnauthorized, map[string]interface{}{"error": "Session ended"})
+			}
 
 			c.Set("user", token)
 			if passwordChangeRequiredBlocks(c, claims) {
@@ -416,13 +426,13 @@ func ldapDirectoryOrNil(svc *services.LDAPAuthService) ldapDirectory {
 
 // generateToken generates a local-account JWT and returns token + sessionId.
 func (h *AuthHandler) generateToken(username string, admin bool, mustChangePassword bool) (string, string, error) {
-	return h.generateSessionToken(username, admin, mustChangePassword, "", "")
+	return h.generateSessionToken(context.Background(), username, admin, mustChangePassword, "", "")
 }
 
 // generateSessionToken generates a JWT for the backend that authenticated the user.
 // authSource "internal" is stored as empty so older local tokens and new ones match.
 // externalID is recorded only for LDAP (the directory DN).
-func (h *AuthHandler) generateSessionToken(username string, admin bool, mustChangePassword bool, authSource, externalID string) (string, string, error) {
+func (h *AuthHandler) generateSessionToken(ctx context.Context, username string, admin bool, mustChangePassword bool, authSource, externalID string) (string, string, error) {
 	sessionID := newSessionID()
 	if authSource == services.AuthSourceInternal {
 		authSource = ""
@@ -430,12 +440,17 @@ func (h *AuthHandler) generateSessionToken(username string, admin bool, mustChan
 	if authSource != services.AuthSourceLDAP {
 		externalID = ""
 	}
+	epoch, err := h.sessionEpochFor(ctx, username, authSource)
+	if err != nil {
+		return "", "", err
+	}
 	claims := &JWTClaims{
 		Username:           username,
 		Admin:              admin,
 		MustChangePassword: mustChangePassword,
 		AuthSource:         authSource,
 		ExternalID:         externalID,
+		SessionEpoch:       epoch,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ID:        sessionID,
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Duration(h.expireHours) * time.Hour)),
@@ -478,13 +493,28 @@ func (h *AuthHandler) authenticateWithAuthTokenHeader(c echo.Context) bool {
 	if err != nil || item == nil {
 		return false
 	}
-	c.Set("user", h.jwtTokenFromAuthTokenItem(item))
+	token := h.jwtTokenFromAuthTokenItem(item)
+	// A disabled account cannot keep working through the tokens it issued.
+	if disabled, err := h.apiTokenAccountDisabled(c, apiTokenCreator(item)); err != nil || disabled {
+		return false
+	}
+	c.Set("user", token)
 	return true
 }
 
 type authTokenUserObject struct {
 	Username  string `json:"username"`
 	UserGroup string `json:"user_group"`
+}
+
+// apiTokenCreator is the username recorded when the token was created, or
+// empty when the token does not name one.
+func apiTokenCreator(item *services.AuthTokenItem) string {
+	var uo authTokenUserObject
+	if len(item.UserObject) > 0 && json.Unmarshal(item.UserObject, &uo) == nil && strings.TrimSpace(uo.Username) != "" {
+		return strings.TrimSpace(uo.Username)
+	}
+	return strings.TrimSpace(item.CreatorGUID)
 }
 
 func (h *AuthHandler) jwtTokenFromAuthTokenItem(item *services.AuthTokenItem) *jwt.Token {

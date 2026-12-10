@@ -203,6 +203,13 @@ func (h *AuthHandler) JWTMiddlewareV4() echo.MiddlewareFunc {
 					return writeError(c, http.StatusUnauthorized, "Unauthorized", "Token revoked")
 				}
 			}
+			ended, err := h.sessionAccountEnded(c, claims)
+			if err != nil {
+				return writeError(c, http.StatusServiceUnavailable, "Service Unavailable", "Account lookup unavailable")
+			}
+			if ended {
+				return writeError(c, http.StatusUnauthorized, "Unauthorized", "Session ended")
+			}
 			c.Set("user", token)
 			c.Set("auth_source", src)
 			if passwordChangeRequiredBlocks(c, claims) {
