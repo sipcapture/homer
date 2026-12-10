@@ -409,6 +409,10 @@ func (hs *HTTPSServer) handleWebSocket(ctx *fasthttp.RequestCtx) {
 		logger.Info("HTTPS WebSocket: new connection", "remote", conn.RemoteAddr())
 		metrics.IncrementActiveConnections("websocket")
 
+		// A message is one packet; a longer one closes the connection
+		// before it is buffered.
+		conn.SetReadLimit(maxPktLen)
+
 		conn.SetReadDeadline(time.Now().Add(60 * time.Second))
 		conn.SetPongHandler(func(string) error {
 			conn.SetReadDeadline(time.Now().Add(60 * time.Second))

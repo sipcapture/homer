@@ -60,6 +60,13 @@ func handleIngestPOST(h *HEPInput, ctx *fasthttp.RequestCtx, protocol string, re
 		ctx.Error("Empty request body", fasthttp.StatusBadRequest)
 		return
 	}
+	// One request carries one packet. The other transports refuse a packet
+	// over maxPktLen; without the same limit here every queued request could
+	// hold a body as large as the HTTP server accepts.
+	if len(body) > maxPktLen {
+		ctx.Error("HEP packet too large", fasthttp.StatusRequestEntityTooLarge)
+		return
+	}
 	packet := copyPacketToPool(h, body)
 	if !enqueueHTTPPacket(h, protocol, packet, recv) {
 		ctx.Error("Service Unavailable", fasthttp.StatusServiceUnavailable)
