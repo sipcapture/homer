@@ -1050,6 +1050,10 @@ type AuthConfig struct {
 	// DisablePasswordLogin hides internal/LDAP password login from discovery and rejects
 	// POST /api/v4/auth/sessions (OAuth-only deployments).
 	DisablePasswordLogin bool `json:"disable_password_login,omitempty" mapstructure:"disable_password_login" default:"false"`
+	// LoginMaxFailures is how many failed password attempts one client may make
+	// against one username in five minutes before further attempts get 429.
+	// 0 uses the built-in default (10); a negative value removes the limit.
+	LoginMaxFailures int `json:"login_max_failures,omitempty" mapstructure:"login_max_failures" default:"0"`
 	// InternalPosition orders the internal password method in GET /api/v4/auth/providers
 	// against coordinator.ldap.position; the login UI lists methods by ascending position
 	// and preselects the first. Set it above ldap.position to make LDAP the default.
@@ -1070,8 +1074,9 @@ func (a AuthConfig) MarshalJSON() ([]byte, error) {
 			FallbackAuthType     string `json:"fallback_auth_type,omitempty"`
 			DisablePasswordLogin bool   `json:"disable_password_login,omitempty"`
 			InternalPosition     int    `json:"internal_position,omitempty"`
+			LoginMaxFailures     int    `json:"login_max_failures,omitempty"`
 		}
-		o := out{Type: "internal", InternalPosition: a.InternalPosition}
+		o := out{Type: "internal", InternalPosition: a.InternalPosition, LoginMaxFailures: a.LoginMaxFailures}
 		if u := strings.TrimSpace(a.AdminUser); u != "" && u != "admin" {
 			o.AdminUser = a.AdminUser
 		}
@@ -1093,6 +1098,7 @@ func (a AuthConfig) MarshalJSON() ([]byte, error) {
 		FallbackAuthType     string `json:"fallback_auth_type,omitempty"`
 		DisablePasswordLogin bool   `json:"disable_password_login,omitempty"`
 		InternalPosition     int    `json:"internal_position,omitempty"`
+		LoginMaxFailures     int    `json:"login_max_failures,omitempty"`
 	}
 	return json.Marshal(out{
 		Type:                 strings.TrimSpace(a.Type),
@@ -1101,6 +1107,7 @@ func (a AuthConfig) MarshalJSON() ([]byte, error) {
 		FallbackAuthType:     strings.TrimSpace(a.FallbackAuthType),
 		DisablePasswordLogin: a.DisablePasswordLogin,
 		InternalPosition:     a.InternalPosition,
+		LoginMaxFailures:     a.LoginMaxFailures,
 	})
 }
 

@@ -53,6 +53,8 @@ type AuthHandler struct {
 	apiSettings  config.APISettingsConfig
 	// fallbackAuthType is coordinator.auth.fallback_auth_type (internal|ldap); empty disables.
 	fallbackAuthType string
+	// logins limits failed password attempts (coordinator.auth.login_max_failures).
+	logins *loginThrottle
 	// disablePasswordLogin is coordinator.auth.disable_password_login (OAuth-only UI/API).
 	disablePasswordLogin bool
 	// internalPosition and ldapPosition order the password methods in
@@ -146,7 +148,15 @@ func NewAuthHandlerWithUserService(
 		disablePasswordLogin: disablePasswordLogin,
 		internalPosition:     0,
 		ldapPosition:         1,
+		logins:               newLoginThrottle(0),
 	}
+}
+
+// SetLoginMaxFailures sets coordinator.auth.login_max_failures: the failed
+// password attempts one client may make against one username in five minutes.
+// Zero keeps DefaultLoginMaxFailures and a negative value removes the limit.
+func (h *AuthHandler) SetLoginMaxFailures(max int) {
+	h.logins = newLoginThrottle(max)
 }
 
 // SetPasswordLoginPositions sets the discovery order of the internal and LDAP
@@ -276,12 +286,19 @@ func (h *AuthHandler) Login(c echo.Context) error {
 		})
 	}
 
+	if loginThrottled(c, h.logins, req.Username) {
+		return c.JSON(http.StatusTooManyRequests, map[string]interface{}{
+			"error": tooManyLoginAttempts,
+		})
+	}
 	user, authErr := h.authenticatePasswordWithFallback(c.Request().Context(), req.Username, req.Password, authType)
 	if authErr != nil || user == nil {
+		h.logins.failed(req.Username, c.RealIP())
 		return c.JSON(http.StatusUnauthorized, map[string]interface{}{
 			"error": "Invalid credentials",
 		})
 	}
+	h.logins.succeeded(req.Username, c.RealIP())
 
 	// Generate JWT token. The source is the backend that succeeded, including
 	// fallback, not the type the client asked for.

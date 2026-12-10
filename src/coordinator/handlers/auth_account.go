@@ -89,7 +89,10 @@ func (h *AuthHandler) apiTokenAccountDisabled(c echo.Context, username string) (
 // email address needs the same proof on an account that is not linked to an
 // identity provider, because oauth2 link_by_email attaches the next verified
 // login with that address to the account.
-func confirmCurrentPassword(users *services.UserService, user *services.User, email, password *string, current string) (int, string) {
+//
+// A wrong current password counts as a failed login for the account, so a
+// held session is not a way to try passwords without the login limit.
+func confirmCurrentPassword(c echo.Context, logins *loginThrottle, users *services.UserService, user *services.User, email, password *string, current string) (int, string) {
 	changesPassword := password != nil
 	changesEmail := email != nil &&
 		!strings.EqualFold(strings.TrimSpace(*email), strings.TrimSpace(user.Email)) &&
@@ -100,7 +103,11 @@ func confirmCurrentPassword(users *services.UserService, user *services.User, em
 	if current == "" {
 		return http.StatusBadRequest, "current_password is required to change the password or the email address"
 	}
+	if loginThrottled(c, logins, user.Username) {
+		return http.StatusTooManyRequests, tooManyLoginAttempts
+	}
 	if !users.CheckPassword(user, current) {
+		logins.failed(user.Username, c.RealIP())
 		return http.StatusForbidden, "Current password is incorrect"
 	}
 	return 0, ""

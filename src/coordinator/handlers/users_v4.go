@@ -21,6 +21,16 @@ import (
 
 type UsersHandler struct {
 	userService *services.UserService
+	// logins is the failed-password counter shared with the login routes.
+	logins *loginThrottle
+}
+
+// ShareLoginThrottle makes current-password checks on the users API count
+// against the same limit as password logins.
+func (h *UsersHandler) ShareLoginThrottle(auth *AuthHandler) {
+	if auth != nil {
+		h.logins = auth.logins
+	}
 }
 
 func NewUsersHandler(userService *services.UserService) *UsersHandler {
@@ -254,7 +264,7 @@ func (h *UsersHandler) V4UsersUpdate(c echo.Context) error {
 		if req.CurrentPassword != nil {
 			current = *req.CurrentPassword
 		}
-		if status, detail := confirmCurrentPassword(h.userService, self, req.Email, req.Password, current); status != 0 {
+		if status, detail := confirmCurrentPassword(c, h.logins, h.userService, self, req.Email, req.Password, current); status != 0 {
 			return writeError(c, status, http.StatusText(status), detail)
 		}
 	}

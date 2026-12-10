@@ -30,13 +30,20 @@ type accountTest struct {
 	admin string
 }
 
+// newAccountTest has no limit on failed password attempts: these tests make
+// more of them against one account than the default allows.
 func newAccountTest(t *testing.T) *accountTest {
+	return newAccountTestWithLoginLimit(t, -1)
+}
+
+func newAccountTestWithLoginLimit(t *testing.T, loginMaxFailures int) *accountTest {
 	t.Helper()
 	c, err := New(&config.CoordinatorConfig{
 		Enable:         true,
 		SettingsDBPath: filepath.Join(t.TempDir(), "settings.duckdb"),
 		JWT:            config.JWTConfig{Secret: accountTestSecret, ExpireHours: 1},
 		APISettings:    config.APISettingsConfig{EnableTokenAccess: true},
+		Auth:           config.AuthConfig{LoginMaxFailures: loginMaxFailures},
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -59,6 +66,8 @@ func (a *accountTest) in(t *testing.T) *accountTest {
 type credential struct {
 	bearer   string
 	apiToken string
+	// from is the client address of the request, when it matters.
+	from string
 }
 
 func (a *accountTest) do(method, path, body string, cred credential) *httptest.ResponseRecorder {
@@ -71,6 +80,9 @@ func (a *accountTest) do(method, path, body string, cred credential) *httptest.R
 	}
 	if cred.apiToken != "" {
 		req.Header.Set("Auth-Token", cred.apiToken)
+	}
+	if cred.from != "" {
+		req.RemoteAddr = cred.from + ":40000"
 	}
 	rec := httptest.NewRecorder()
 	a.c.echo.ServeHTTP(rec, req)
@@ -414,5 +426,79 @@ func TestSessionAccountCheckLeavesOtherSessionsAlone(t *testing.T) {
 		if got := a.me(credential{bearer: ghost}); got != http.StatusUnauthorized {
 			t.Fatalf("session without an account: got %d want 401", got)
 		}
+	})
+}
+
+// Password login had no limit: anyone who could reach the coordinator could
+// try passwords for a known username as fast as the server answered.
+func TestPasswordLoginIsThrottled(t *testing.T) {
+	const password = "bob's first password"
+	loginFrom := func(a *accountTest, path, name, pass, from string) *httptest.ResponseRecorder {
+		return a.do(http.MethodPost, path, fmt.Sprintf(`{"username":%q,"password":%q}`, name, pass), credential{from: from})
+	}
+	const (
+		v4        = "/api/v4/auth/sessions"
+		v3        = "/api/v3/auth"
+		guesser   = "198.51.100.7"
+		bystander = "203.0.113.9"
+	)
+
+	t.Run("a client that keeps guessing is refused, with the right password too", func(t *testing.T) {
+		a := newAccountTestWithLoginLimit(t, 0)
+		a.createUser("bob", password, "user")
+		for i := 0; i < handlers.DefaultLoginMaxFailures; i++ {
+			// The v3 and v4 routes count together.
+			path := v4
+			if i%2 == 1 {
+				path = v3
+			}
+			a.want(loginFrom(a, path, "bob", fmt.Sprintf("guess %d", i), guesser), http.StatusUnauthorized, fmt.Sprintf("guess %d", i))
+		}
+		for _, path := range []string{v4, v3} {
+			rec := loginFrom(a, path, "Bob", password, guesser)
+			a.want(rec, http.StatusTooManyRequests, "login after the limit on "+path)
+			if rec.Header().Get("Retry-After") == "" {
+				t.Fatalf("%s: no Retry-After", path)
+			}
+		}
+		// The owner of the account, on another address, still gets in, and so
+		// does another user on the guesser's address.
+		a.want(loginFrom(a, v4, "bob", password, bystander), http.StatusCreated, "bob from another address")
+		a.want(loginFrom(a, v4, "admin", testAdminPassword, guesser), http.StatusCreated, "admin from the guesser's address")
+	})
+
+	t.Run("a successful login clears the client's failures", func(t *testing.T) {
+		a := newAccountTestWithLoginLimit(t, 3)
+		a.createUser("bob", password, "user")
+		for round := 0; round < 3; round++ {
+			a.want(loginFrom(a, v4, "bob", "typo", guesser), http.StatusUnauthorized, "typo")
+			a.want(loginFrom(a, v4, "bob", "typo again", guesser), http.StatusUnauthorized, "second typo")
+			a.want(loginFrom(a, v4, "bob", password, guesser), http.StatusCreated, "right password")
+		}
+	})
+
+	t.Run("a held session cannot guess the current password without the limit", func(t *testing.T) {
+		a := newAccountTestWithLoginLimit(t, 3)
+		id := a.createUser("bob", password, "user")
+		session := credential{bearer: a.mustLogin("bob", password), from: guesser}
+		for i, path := range []string{"/api/v4/me", "/api/v4/users/" + id, "/api/v4/me"} {
+			body := fmt.Sprintf(`{"password":"taken over","current_password":"guess %d"}`, i)
+			a.want(a.do(http.MethodPatch, path, body, session), http.StatusForbidden, "wrong current password")
+		}
+		for _, path := range []string{"/api/v4/me", "/api/v4/users/" + id} {
+			body := fmt.Sprintf(`{"password":"taken over","current_password":%q}`, password)
+			a.want(a.do(http.MethodPatch, path, body, session), http.StatusTooManyRequests, "current password after the limit on "+path)
+		}
+		a.want(loginFrom(a, v4, "bob", password, guesser), http.StatusTooManyRequests, "login after the limit")
+		a.want(loginFrom(a, v4, "bob", password, bystander), http.StatusCreated, "bob from another address")
+	})
+
+	t.Run("login_max_failures below zero removes the limit", func(t *testing.T) {
+		a := newAccountTestWithLoginLimit(t, -1)
+		a.createUser("bob", password, "user")
+		for i := 0; i < handlers.DefaultLoginMaxFailures+2; i++ {
+			a.want(loginFrom(a, v4, "bob", "guess", guesser), http.StatusUnauthorized, "guess")
+		}
+		a.want(loginFrom(a, v4, "bob", password, guesser), http.StatusCreated, "right password")
 	})
 }
