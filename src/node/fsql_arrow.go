@@ -42,6 +42,7 @@ const fsqlBatchSize = 1024
 func streamRows(ctx context.Context, rows *sql.Rows, schema *arrow.Schema, ch chan<- flight.StreamChunk) error {
 	mem := memory.NewGoAllocator()
 	numCols := schema.NumFields()
+	total := 0
 	for {
 		builders := make([]array.Builder, numCols)
 		for i, f := range schema.Fields() {
@@ -72,6 +73,13 @@ func streamRows(ctx context.Context, rows *sql.Rows, schema *arrow.Schema, ch ch
 				appendFsqlValue(builders[i], schema.Field(i).Type, val)
 			}
 			n++
+		}
+		total += n
+		if err := resultRowsExceeded(total); err != nil {
+			for _, b := range builders {
+				b.Release()
+			}
+			return status.Error(codes.ResourceExhausted, err.Error())
 		}
 		if n == 0 {
 			for _, b := range builders {
