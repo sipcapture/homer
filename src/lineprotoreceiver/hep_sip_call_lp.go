@@ -68,6 +68,9 @@ func lineProtoPointToSIPCallRow(p *LineProtoPoint) ([]interface{}, error) {
 		"cid":           stringField(m, "cid"),
 		"payload":       stringField(m, "payload"),
 		"data_extra":    extra,
+		// Line protocol carries the message as text. The binary SIP-I
+		// body has its own column, which stays empty here.
+		"isup_body": nil,
 	}
 
 	row := make([]interface{}, len(cols))
