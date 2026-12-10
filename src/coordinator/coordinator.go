@@ -233,6 +233,7 @@ func (c *Coordinator) setupEcho() {
 		},
 	}))
 	c.echo.Use(middleware.RequestID())
+	c.echo.Use(requestBodyLimit())
 
 	// Logger middleware
 	// Request logger. Query-string credentials (e.g. ?access_token=) are masked.
