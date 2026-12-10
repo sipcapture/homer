@@ -239,3 +239,83 @@ func callid(e Event) string {
 	}
 	return e.SIP.CallID
 }
+
+// A subscriber that leaves while packets are published must not end the
+// process. Publish takes its list of subscribers and sends to them after
+// it released the lock; a subscriber that cancelled in between has a
+// closed channel, and a send on a closed channel panics. Publish runs in
+// the ingest worker, where nothing recovers.
+func TestSubscriberLeavingDuringPublishDoesNotPanic(t *testing.T) {
+	b := NewBroker(Config{Enable: true, BufferSize: 16, MaxSubscribers: 64, PerSubQueueLen: 4})
+
+	stop := make(chan struct{})
+	panicked := make(chan any, 8)
+	var publishers sync.WaitGroup
+	for p := 0; p < 4; p++ {
+		publishers.Add(1)
+		go func() {
+			defer publishers.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					panicked <- r
+				}
+			}()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					b.Publish(mkEvent(1, "INVITE", "c"))
+				}
+			}
+		}()
+	}
+
+	var subscribers sync.WaitGroup
+	for s := 0; s < 8; s++ {
+		subscribers.Add(1)
+		go func() {
+			defer subscribers.Done()
+			for i := 0; i < 5000; i++ {
+				_, cancel, err := b.Subscribe(Filter{})
+				if err != nil {
+					t.Errorf("Subscribe: %v", err)
+					return
+				}
+				cancel()
+			}
+		}()
+	}
+	subscribers.Wait()
+	close(stop)
+	publishers.Wait()
+
+	select {
+	case r := <-panicked:
+		t.Fatalf("Publish panicked: %v", r)
+	default:
+	}
+	if n := b.Stats().Subscribers; n != 0 {
+		t.Fatalf("subscribers left: %d", n)
+	}
+}
+
+// After cancel the channel is closed and stays readable to its end.
+func TestCancelClosesTheChannelOnce(t *testing.T) {
+	b := NewBroker(Config{Enable: true, MaxSubscribers: 4, PerSubQueueLen: 4})
+	ch, cancel, err := b.Subscribe(Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Publish(mkEvent(1, "INVITE", "c"))
+	cancel()
+	cancel()
+	b.Publish(mkEvent(1, "INVITE", "c"))
+
+	if _, ok := <-ch; !ok {
+		t.Fatal("the event sent before cancel is gone")
+	}
+	if _, ok := <-ch; ok {
+		t.Fatal("an event arrived after cancel")
+	}
+}

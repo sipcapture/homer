@@ -46,6 +46,11 @@ type subscriber struct {
 	mu       sync.Mutex
 	tokens   int
 	lastTick time.Time
+
+	// closed is set under mu when the subscriber cancels, before ch is
+	// closed. Publish sends under the same mutex, so it never sends on
+	// a closed channel.
+	closed bool
 }
 
 // Broker is a small in-memory pub-sub over Event values. Safe for
@@ -121,15 +126,44 @@ func (b *Broker) Publish(evt Event) {
 			b.droppedFilterN.Add(1)
 			continue
 		}
-		if !s.takeToken(b.cfg.RatePerSubPPS) {
+		switch s.deliver(evt, b.cfg.RatePerSubPPS) {
+		case droppedRate:
 			b.droppedRateN.Add(1)
-			continue
-		}
-		select {
-		case s.ch <- evt:
-		default:
+		case droppedBackpressure:
 			b.droppedBackpressureN.Add(1)
 		}
+	}
+}
+
+// What deliver did with an event.
+const (
+	delivered = iota
+	droppedRate
+	droppedBackpressure
+	subscriberGone
+)
+
+// deliver puts evt on the subscriber's channel without blocking.
+//
+// Publish works on a list of subscribers that it took before it released
+// the broker lock, so a subscriber on that list may have cancelled since.
+// Its channel is closed, and a send on a closed channel panics: in the
+// ingest worker that ends the process. The send and the close therefore
+// happen under the subscriber's mutex.
+func (s *subscriber) deliver(evt Event, ratePPS int) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return subscriberGone
+	}
+	if !s.takeTokenLocked(ratePPS) {
+		return droppedRate
+	}
+	select {
+	case s.ch <- evt:
+		return delivered
+	default:
+		return droppedBackpressure
 	}
 }
 
@@ -181,7 +215,10 @@ func (b *Broker) Subscribe(f Filter) (<-chan Event, func(), error) {
 			b.mu.Lock()
 			delete(b.subs, id)
 			b.mu.Unlock()
+			s.mu.Lock()
+			s.closed = true
 			close(s.ch)
+			s.mu.Unlock()
 		})
 	}
 	return s.ch, cancel, nil
@@ -245,15 +282,14 @@ func (b *Broker) Stats() Stats {
 	}
 }
 
-// takeToken consumes one token from the per-subscriber bucket. Returns
+// takeTokenLocked consumes one token from the per-subscriber bucket. Returns
 // false when the bucket is empty, meaning the event should be dropped
 // on this subscriber. Rate 0 means unlimited.
-func (s *subscriber) takeToken(ratePPS int) bool {
+// The caller holds s.mu.
+func (s *subscriber) takeTokenLocked(ratePPS int) bool {
 	if ratePPS <= 0 {
 		return true
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	// Refill: we give back `ratePPS` tokens every whole second since
 	// the last refill. Using time.Since here (not wall-clock arithmetic
