@@ -2012,16 +2012,31 @@ func buildExportExcludeIPClause(whitelist []string) string {
 	return b.String()
 }
 
+// exportFilenameForSessionIDs names an export after the session it holds.
+//
+// The name goes into a quoted Content-Disposition parameter, and a session id
+// is a Call-ID: text chosen by whoever sent the SIP message or built the
+// export or share request. Only letters, digits, '.', '-' and '_' are kept.
+// A quote would end the parameter and let the id append its own, such as a
+// filename*= with another name and extension for the downloaded file.
 func exportFilenameForSessionIDs(ids []string, ext string) string {
-	safe := strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_", "@", "_")
 	var sid string
 	if len(ids) > 1 {
 		sid = fmt.Sprintf("multi_%d_sessions", len(ids))
-	} else {
-		sid = safe.Replace(ids[0])
+	} else if len(ids) == 1 {
+		sid = strings.Map(func(r rune) rune {
+			switch {
+			case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '-', r == '_':
+				return r
+			}
+			return '_'
+		}, ids[0])
 	}
 	if len(sid) > 64 {
 		sid = sid[:64]
+	}
+	if sid == "" {
+		sid = "session"
 	}
 	return fmt.Sprintf("homer_%s.%s", sid, ext)
 }
