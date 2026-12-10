@@ -39,6 +39,9 @@ type sessionState struct {
 	metadataXML []byte
 	recordingID string
 	lastSeen    time.Time
+	// confirmed is set when the peer acknowledged the answer to its INVITE.
+	// Like lastSeen it is guarded by Server.mu.
+	confirmed bool
 }
 
 const (
@@ -48,9 +51,15 @@ const (
 	// once the table is full. A session ends with BYE, which a lost peer or a
 	// sender of stray INVITEs never sends.
 	sessionIdleTimeout = 24 * time.Hour
+	// sessionUnconfirmedTimeout is how long a session is kept, once the table
+	// is full, when the ACK for its INVITE never came. A recording client
+	// sends the ACK within seconds (SIP gives up on it after 32). Without
+	// this, as many INVITEs as the table has places kept every recording
+	// out for sessionIdleTimeout.
+	sessionUnconfirmedTimeout = 2 * time.Minute
 	// sessionSweepInterval spaces the searches for idle sessions, so a full
 	// table does not cost a scan for every INVITE.
-	sessionSweepInterval = time.Minute
+	sessionSweepInterval = 10 * time.Second
 	// maxInviteBody is the largest INVITE body that is parsed and whose
 	// metadata is kept. Recording metadata is a few kilobytes.
 	maxInviteBody = 256 << 10
@@ -192,7 +201,8 @@ func (s *Server) hasRoom(now time.Time) bool {
 	}
 	s.lastSweep = now
 	for callID, sess := range s.sessions {
-		if now.Sub(sess.lastSeen) >= sessionIdleTimeout {
+		idle := now.Sub(sess.lastSeen)
+		if idle >= sessionIdleTimeout || (!sess.confirmed && idle >= sessionUnconfirmedTimeout) {
 			delete(s.sessions, callID)
 			delete(s.dialogs, callID)
 		}
@@ -202,11 +212,20 @@ func (s *Server) hasRoom(now time.Time) bool {
 
 // touch returns the session of callID and marks it as in use.
 func (s *Server) touch(callID string) *sessionState {
+	return s.touchAt(callID, time.Now(), false)
+}
+
+// touchAt marks the session of callID as in use at now and, with confirm, as
+// acknowledged by the peer.
+func (s *Server) touchAt(callID string, now time.Time, confirm bool) *sessionState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sess := s.sessions[callID]
 	if sess != nil {
-		sess.lastSeen = time.Now()
+		sess.lastSeen = now
+		if confirm {
+			sess.confirmed = true
+		}
 	}
 	return sess
 }
@@ -236,6 +255,7 @@ func (s *Server) admit(callID, fromTag string, siprec bool, rec *metadata.Record
 		metadataXML: prev.metadataXML,
 		recordingID: prev.recordingID,
 		lastSeen:    now,
+		confirmed:   prev.confirmed,
 	}
 	if rec != nil {
 		sess.metadata = rec
@@ -332,7 +352,7 @@ func (s *Server) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 }
 
 func (s *Server) onAck(req *sip.Request, tx sip.ServerTransaction) {
-	sess := s.touch(requestCallID(req))
+	sess := s.touchAt(requestCallID(req), time.Now(), true)
 	s.persistRequest(req, "ACK", sess, nil)
 }
 

@@ -24,7 +24,7 @@ Homer includes a **Signaling SRS** (SIPREC Session Recording Server) per RFC 786
 
 Set `advertise_ip` to the address SRC/SBC must reach for SIP and SDP.
 
-`max_sessions` (default 10000) is the number of recording sessions kept between INVITE and BYE. An INVITE for a new session over the limit is answered with `503` and `Retry-After: 60`; re-INVITEs of open sessions are still answered. When the table is full, sessions that saw no request for 24 hours are dropped. An INVITE body over 256 KiB is answered with `413`.
+`max_sessions` (default 10000) is the number of recording sessions kept between INVITE and BYE. An INVITE for a new session over the limit is answered with `503` and `Retry-After: 60`; re-INVITEs of open sessions are still answered. When the table is full, sessions that saw no request for 24 hours are dropped, and so are sessions whose INVITE was not acknowledged with an ACK within two minutes. An INVITE body over 256 KiB is answered with `413`.
 
 The listener has no authentication: it answers any host that can reach `sip_port`. Restrict that port to your SRC/SBC addresses with a firewall.
 
