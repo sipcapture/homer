@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/sipcapture/homer-core/src/storage/ducklake"
 )
 
 // quoteIdent wraps a DuckDB identifier in double quotes, escaping embedded quotes.
@@ -84,7 +86,7 @@ func (n *Node) handleMetadataStats(w http.ResponseWriter, r *http.Request) {
 	minNs, maxNs, err := nodeTimeRange(n.db)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{
-			"error": err.Error(),
+			"error": ducklake.RedactError(err).Error(),
 		})
 		return
 	}

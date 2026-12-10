@@ -738,9 +738,10 @@ func runSelectQuery(ctx context.Context, db *sql.DB, query string) ([]map[string
 	}
 	data, cols, err := scanSelectQuery(ctx, db, query)
 	if err == nil || !staleParquetMagic(err) || !dropStaleParquetCache(ctx, db, err) {
-		return data, cols, err
+		return data, cols, ducklake.RedactError(err)
 	}
-	return scanSelectQuery(ctx, db, query)
+	data, cols, err = scanSelectQuery(ctx, db, query)
+	return data, cols, ducklake.RedactError(err)
 }
 
 func scanSelectQuery(ctx context.Context, db *sql.DB, query string) ([]map[string]interface{}, []string, error) {
@@ -1312,6 +1313,7 @@ func (n *Node) handleQuery(w http.ResponseWriter, r *http.Request) {
 	if !shouldUseSQLQuery(rewrittenSQL) {
 		res, err := db.ExecContext(r.Context(), rewrittenSQL)
 		if err != nil {
+			err = ducklake.RedactError(err)
 			logger.Error("Node: Exec failed", "sql", req.SQL, "rewritten", rewrittenSQL, "error", err)
 			writeJSON(w, http.StatusOK, QueryResponse{
 				Success: false,
@@ -1490,6 +1492,7 @@ func (n *Node) handleExec(w http.ResponseWriter, r *http.Request) {
 	logger.Info("Node: handleExec", "proto_type", req.ProtoType, "sub_type", req.SubType, "rows", len(req.Rows))
 	res, err := db.ExecContext(r.Context(), query, args...)
 	if err != nil {
+		err = ducklake.RedactError(err)
 		logger.Error("Node: Exec failed", "error", err)
 		writeJSON(w, http.StatusOK, QueryResponse{
 			Success: false,
@@ -2117,6 +2120,7 @@ func (n *Node) vacuumVolumeSQL(db maintenancelock.SQL, lakeName string, expireSe
 	for _, step := range steps {
 		result := map[string]interface{}{"step": step.name}
 		if _, err := db.Exec(step.query); err != nil {
+			err = ducklake.RedactError(err)
 			slog.Warn("ducklake_"+step.name+" failed", "lake", lakeName, "error", err)
 			result["error"] = err.Error()
 		} else {
