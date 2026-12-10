@@ -74,6 +74,11 @@ type UserService struct {
 	accounts accountCache
 }
 
+// ErrAuthBackendUnavailable is returned when a password could not be checked
+// because the directory or the user database did not answer. It says nothing
+// about the password, so it is not a failed attempt.
+var ErrAuthBackendUnavailable = errors.New("authentication backend unavailable")
+
 // ErrEmptyPassword is returned when a new password is empty or only spaces.
 var ErrEmptyPassword = errors.New("password must not be empty")
 
@@ -194,6 +199,9 @@ func (s *UserService) Authenticate(ctx context.Context, username, password strin
 	username = strings.TrimSpace(username)
 	password = strings.TrimSpace(password)
 	user, err := s.GetUserByUsername(ctx, username)
+	if err != nil && err.Error() != "user not found" {
+		return nil, fmt.Errorf("%w: %v", ErrAuthBackendUnavailable, err)
+	}
 	if err != nil || user == nil {
 		if password != "" {
 			passwordhash.VerifyAbsent(password)

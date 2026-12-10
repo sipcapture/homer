@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -200,17 +201,36 @@ func (h *AuthHandler) authenticatePasswordWithFallback(ctx context.Context, user
 		chain = append(chain, fb)
 	}
 	var lastErr error
+	unavailable := false
 	for _, t := range chain {
 		u, err := h.tryPasswordBackend(ctx, username, password, t)
 		if err == nil && u != nil {
 			return u, nil
+		}
+		if errors.Is(err, services.ErrAuthBackendUnavailable) {
+			unavailable = true
 		}
 		lastErr = err
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("invalid credentials")
 	}
+	// One backend that did not answer leaves open whether the password was
+	// right, whatever the other one said.
+	if unavailable && !errors.Is(lastErr, services.ErrAuthBackendUnavailable) {
+		lastErr = fmt.Errorf("%w: %v", services.ErrAuthBackendUnavailable, lastErr)
+	}
 	return nil, lastErr
+}
+
+// loginFailed counts a refused password login, unless the password could not
+// be checked at all: a directory that is down must not lock the accounts of
+// the people who keep trying.
+func (h *AuthHandler) loginFailed(c echo.Context, username string, authErr error) {
+	if errors.Is(authErr, services.ErrAuthBackendUnavailable) {
+		return
+	}
+	h.logins.failed(username, c.RealIP())
 }
 
 // LoginRequest represents the login request body
@@ -293,7 +313,7 @@ func (h *AuthHandler) Login(c echo.Context) error {
 	}
 	user, authErr := h.authenticatePasswordWithFallback(c.Request().Context(), req.Username, req.Password, authType)
 	if authErr != nil || user == nil {
-		h.logins.failed(req.Username, c.RealIP())
+		h.loginFailed(c, req.Username, authErr)
 		return c.JSON(http.StatusUnauthorized, map[string]interface{}{
 			"error": "Invalid credentials",
 		})
