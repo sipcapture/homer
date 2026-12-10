@@ -115,10 +115,15 @@ func (h *AuthHandler) V4CreateSession(c echo.Context) error {
 		return writeError(c, http.StatusBadRequest, "Bad Request", "Invalid authentication type")
 	}
 
+	if loginThrottled(c, h.logins, req.Username) {
+		return writeLoginThrottled(c)
+	}
 	user, authErr := h.authenticatePasswordWithFallback(c.Request().Context(), req.Username, req.Password, authType)
 	if authErr != nil || user == nil {
+		h.logins.failed(req.Username, c.RealIP())
 		return writeError(c, http.StatusUnauthorized, "Unauthorized", "Invalid credentials")
 	}
+	h.logins.succeeded(req.Username, c.RealIP())
 
 	mustChange := passwordhash.IsDisallowedDefaultHash(user.PasswordHash)
 	token, _, err := h.generateSessionToken(c.Request().Context(), user.Username, user.IsAdmin, mustChange, user.AuthSource, user.ExternalID)
@@ -357,7 +362,7 @@ func (h *AuthHandler) V4PatchMe(c echo.Context) error {
 	// The forced change of the historical default password is exempt: that
 	// password is public, and the session was opened with it a moment ago.
 	if !claims.MustChangePassword {
-		if status, detail := confirmCurrentPassword(h.userService, dbUser, email, password, req.CurrentPassword); status != 0 {
+		if status, detail := confirmCurrentPassword(c, h.logins, h.userService, dbUser, email, password, req.CurrentPassword); status != 0 {
 			return writeError(c, status, http.StatusText(status), detail)
 		}
 	}

@@ -195,6 +195,9 @@ func (s *UserService) Authenticate(ctx context.Context, username, password strin
 	password = strings.TrimSpace(password)
 	user, err := s.GetUserByUsername(ctx, username)
 	if err != nil || user == nil {
+		if password != "" {
+			passwordhash.VerifyAbsent(password)
+		}
 		return nil, fmt.Errorf("invalid credentials")
 	}
 	if password == "" || !s.verifyPassword(password, user.PasswordHash) {

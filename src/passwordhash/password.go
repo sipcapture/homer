@@ -9,6 +9,7 @@ package passwordhash
 import (
 	"errors"
 	"strings"
+	"sync"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -49,6 +50,21 @@ func MustHash(password string) string {
 		panic(err)
 	}
 	return h
+}
+
+var absentHash = sync.OnceValue(func() []byte {
+	h, err := bcrypt.GenerateFromPassword([]byte("no such account"), bcryptCost)
+	if err != nil {
+		panic(err)
+	}
+	return h
+})
+
+// VerifyAbsent spends the time Verify takes on a bcrypt hash, for a login
+// whose account does not exist. Without it such a login answers in a fraction
+// of the time, which tells a caller which usernames exist.
+func VerifyAbsent(password string) {
+	_ = bcrypt.CompareHashAndPassword(absentHash(), []byte(password))
 }
 
 // Verify checks password against a stored hash (bcrypt or legacy SHA-256 hex).

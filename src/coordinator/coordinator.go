@@ -280,10 +280,12 @@ func (c *Coordinator) setupRoutes() {
 		c.config.Auth.DisablePasswordLogin,
 	)
 	authHandler.SetPasswordLoginPositions(c.config.Auth.InternalPosition, c.config.LDAP.Position)
+	authHandler.SetLoginMaxFailures(c.config.Auth.LoginMaxFailures)
 	if c.runtimeState != nil {
 		authHandler.SetRuntimeState(c.runtimeState)
 	}
 	usersHandler := handlers.NewUsersHandler(userService)
+	usersHandler.ShareLoginThrottle(authHandler)
 	userSettingsHandler := handlers.NewUserSettingsHandler(userSettingsService, userMappingService)
 	widgetControl := config.NormalizeWidgetControl(c.config.Widgets.Control)
 	dashboardsHandler := handlers.NewDashboardsHandler(
