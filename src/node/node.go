@@ -326,8 +326,7 @@ func (n *Node) refreshCredentialChainSecrets() {
 				continue
 			}
 			secretName := fmt.Sprintf("azure_secret_%s", vol.Name)
-			db.Exec(fmt.Sprintf("DROP SECRET IF EXISTS %s;", secretName))
-			createSecret := ducklake.BuildAzureSecretSQL(secretName, vol.AzureAccountName, vol.AzureAccountKey, vol.AzureConnectionString, vol.AzureEndpoint)
+			createSecret := replaceSecretSQL(ducklake.BuildAzureSecretSQL(secretName, vol.AzureAccountName, vol.AzureAccountKey, vol.AzureConnectionString, vol.AzureEndpoint))
 			if _, err := db.Exec(createSecret); err != nil {
 				logger.Warn(fmt.Sprintf("Node: failed to refresh Azure secret for volume %s (DuckDB error omitted)", vol.Name))
 			}
@@ -337,13 +336,22 @@ func (n *Node) refreshCredentialChainSecrets() {
 				continue
 			}
 			secretName := fmt.Sprintf("s3_secret_%s", vol.Name)
-			db.Exec(fmt.Sprintf("DROP SECRET IF EXISTS %s;", secretName))
-			createSecret := ducklake.BuildS3SecretSQL(secretName, vol.S3AccessKeyID, vol.S3SecretKey, vol.S3Region, endpoint, vol.S3UseSSL, vol.S3URLStyle)
+			createSecret := replaceSecretSQL(ducklake.BuildS3SecretSQL(secretName, vol.S3AccessKeyID, vol.S3SecretKey, vol.S3Region, endpoint, vol.S3UseSSL, vol.S3URLStyle))
 			if _, err := db.Exec(createSecret); err != nil {
 				logger.Warn(fmt.Sprintf("Node: failed to refresh S3 secret for volume %s (DuckDB error omitted)", vol.Name))
 			}
 		}
 	}
+}
+
+// replaceSecretSQL turns CREATE SECRET into CREATE OR REPLACE SECRET. A refresh
+// used to drop the secret and then create it. The aws extension resolves the
+// credential chain while it creates the secret, so a moment in which the
+// chain gives nothing (the metadata service not answering) left the volume
+// without any secret until the next refresh. Replacing keeps the one that is
+// there when the new one cannot be made.
+func replaceSecretSQL(create string) string {
+	return strings.Replace(create, "CREATE SECRET", "CREATE OR REPLACE SECRET", 1)
 }
 
 // refreshCatalog opens a fresh in-memory DuckDB, re-ATTACHes DuckLake volumes,
