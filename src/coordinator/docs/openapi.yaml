@@ -55,6 +55,11 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          description: >-
+            Too many failed password attempts for this username or from this
+            client. Retry after the number of seconds in Retry-After
+            (coordinator.auth.login_max_failures).
         "500":
           $ref: "#/components/responses/ServerError"
   /auth/sessions/current:
@@ -289,6 +294,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
@@ -2754,6 +2761,14 @@ components:
           type: string
         password:
           type: string
+          description: >-
+            New password. Changing it ends every session of the account.
+        current_password:
+          type: string
+          description: >-
+            Required when a user without admin rights changes the password of
+            their own account, or its email while the account is not linked to
+            an identity provider. Administrators do not send it.
         name:
           type: string
           description: Display name (users.full_name)
