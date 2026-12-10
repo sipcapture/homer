@@ -150,7 +150,9 @@ func (h *httpServer) readBody(w http.ResponseWriter, r *http.Request, signal str
 		src = gz
 	}
 
-	body, err := io.ReadAll(src)
+	// The limit also bounds the decompressed size: a few megabytes of gzip
+	// expand to gigabytes, and all of it is buffered here.
+	body, err := io.ReadAll(io.LimitReader(src, limit+1))
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
@@ -159,6 +161,10 @@ func (h *httpServer) readBody(w http.ResponseWriter, r *http.Request, signal str
 		}
 		http.Error(w, "failed to read body", http.StatusBadRequest)
 		return nil, "read_error", false
+	}
+	if int64(len(body)) > limit {
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		return nil, "body_too_large", false
 	}
 	_ = signal // kept for future per-signal limits
 	return body, "", true
