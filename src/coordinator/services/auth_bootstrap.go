@@ -68,7 +68,7 @@ func EnsureBootstrapAdminUser(ctx context.Context, db *sql.DB, username, passwor
 		}
 		h := sqlvalidator.SafeString(passwordHash)
 		upd := fmt.Sprintf(
-			`UPDATE users SET password_hash = '%s', updated_at = current_timestamp, is_active = true WHERE id = %d`,
+			`UPDATE users SET password_hash = '%s', updated_at = current_timestamp, is_active = true, `+bumpSessionEpoch+` WHERE id = %d`,
 			h, id,
 		)
 		if _, err := db.ExecContext(ctx, upd); err != nil {
@@ -131,7 +131,7 @@ func ResetOrInsertAdminPassword(ctx context.Context, db *sql.DB, username, passw
 		return fmt.Errorf("lookup admin user: %w", err)
 	default:
 		upd := fmt.Sprintf(
-			`UPDATE users SET password_hash = '%s', updated_at = current_timestamp WHERE id = %d`,
+			`UPDATE users SET password_hash = '%s', updated_at = current_timestamp, `+bumpSessionEpoch+` WHERE id = %d`,
 			h, id,
 		)
 		if _, err := db.ExecContext(ctx, upd); err != nil {

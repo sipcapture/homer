@@ -9,10 +9,13 @@ package services
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sipcapture/homer-core/src/coordinator/sqlvalidator"
@@ -35,6 +38,12 @@ type User struct {
 	OAuthIssuer  string `json:"oauth_issuer,omitempty"`
 	OAuthSubject string `json:"oauth_subject,omitempty"`
 
+	// SessionEpoch is copied into every session token issued for this
+	// account. It changes when the password, the admin flag, the active flag
+	// or the identity-provider link changes, which ends the sessions issued
+	// before that.
+	SessionEpoch int64 `json:"-"`
+
 	// AuthSource and ExternalID are set by the authenticator that accepted
 	// this login. They are not columns in the users table.
 	// AuthSource is AuthSourceInternal or AuthSourceLDAP.
@@ -51,7 +60,7 @@ const (
 	AuthSourceOAuth    = "oauth"
 )
 
-const userSelectColumns = `id, username, password_hash, email, full_name, is_admin, is_active, created_at, updated_at, oauth_issuer, oauth_subject`
+const userSelectColumns = `id, username, password_hash, email, full_name, is_admin, is_active, created_at, updated_at, oauth_issuer, oauth_subject, session_epoch`
 
 // ErrOAuthIdentityTaken means another user already has this iss+sub pair.
 var ErrOAuthIdentityTaken = errors.New("oauth identity already linked to another user")
@@ -61,7 +70,107 @@ var ErrOAuthIdentityAlreadySet = errors.New("user is already linked to another i
 
 // UserService handles user management through FlightSQL
 type UserService struct {
-	db *sql.DB
+	db       *sql.DB
+	accounts accountCache
+}
+
+// ErrEmptyPassword is returned when a new password is empty or only spaces.
+var ErrEmptyPassword = errors.New("password must not be empty")
+
+// bumpSessionEpoch is the SET clause that ends an account's sessions.
+const bumpSessionEpoch = "session_epoch = coalesce(session_epoch, 0) + 1"
+
+// newSessionEpoch returns a random starting epoch for a new account. It is
+// never 0, which is what rows and tokens from before the column carry, and it
+// fits a JSON number without losing precision.
+func newSessionEpoch() (int64, error) {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return 0, fmt.Errorf("session epoch: %w", err)
+	}
+	return int64(binary.BigEndian.Uint64(buf[:])>>12) + 1, nil
+}
+
+// AccountState is what a request needs to know about the account behind its
+// session.
+type AccountState struct {
+	Exists       bool
+	Active       bool
+	SessionEpoch int64
+}
+
+// accountStateTTL bounds how long another coordinator replica keeps accepting
+// a session after an account changed. The replica that made the change drops
+// its answers at once.
+const accountStateTTL = 5 * time.Second
+
+const accountCacheLimit = 10000
+
+type accountAnswer struct {
+	state   AccountState
+	expires time.Time
+}
+
+type accountCache struct {
+	mu      sync.Mutex
+	entries map[string]accountAnswer
+	// changes counts resets, so an answer read before a change is not stored
+	// after it.
+	changes uint64
+}
+
+func accountKey(username string) string {
+	return strings.ToLower(strings.TrimSpace(username))
+}
+
+func (a *accountCache) get(key string, now time.Time) (state AccountState, ok bool, changes uint64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	answer, ok := a.entries[key]
+	if !ok || !now.Before(answer.expires) {
+		return AccountState{}, false, a.changes
+	}
+	return answer.state, true, a.changes
+}
+
+func (a *accountCache) put(key string, state AccountState, now time.Time, changes uint64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.changes != changes {
+		return
+	}
+	if a.entries == nil || len(a.entries) >= accountCacheLimit {
+		a.entries = make(map[string]accountAnswer)
+	}
+	a.entries[key] = accountAnswer{state: state, expires: now.Add(accountStateTTL)}
+}
+
+func (a *accountCache) reset() {
+	a.mu.Lock()
+	a.entries = nil
+	a.changes++
+	a.mu.Unlock()
+}
+
+// AccountState reports whether the named local account exists, is active, and
+// which session epoch it is on. Answers are cached for accountStateTTL.
+func (s *UserService) AccountState(ctx context.Context, username string) (AccountState, error) {
+	key := accountKey(username)
+	now := time.Now()
+	state, ok, changes := s.accounts.get(key, now)
+	if ok {
+		return state, nil
+	}
+	user, err := s.GetUserByUsername(ctx, username)
+	switch {
+	case err == nil && user != nil:
+		state = AccountState{Exists: true, Active: user.IsActive, SessionEpoch: user.SessionEpoch}
+	case err != nil && err.Error() == "user not found":
+	case err != nil:
+		return AccountState{}, err
+	}
+	s.accounts.put(key, state, now, changes)
+	return state, nil
 }
 
 // UserListFilters represents filter and sort options for user listing
@@ -88,7 +197,7 @@ func (s *UserService) Authenticate(ctx context.Context, username, password strin
 	if err != nil || user == nil {
 		return nil, fmt.Errorf("invalid credentials")
 	}
-	if !s.verifyPassword(password, user.PasswordHash) {
+	if password == "" || !s.verifyPassword(password, user.PasswordHash) {
 		return nil, fmt.Errorf("invalid credentials")
 	}
 	if !user.IsActive {
@@ -108,7 +217,7 @@ func (s *UserService) GetUserByUsername(ctx context.Context, username string) (*
 
 	// Case-insensitive match: legacy rows may use different casing than the UI.
 	const query = `
-		SELECT id, username, password_hash, email, full_name, is_admin, is_active, created_at, updated_at, oauth_issuer, oauth_subject
+		SELECT id, username, password_hash, email, full_name, is_admin, is_active, created_at, updated_at, oauth_issuer, oauth_subject, session_epoch
 		FROM users
 		WHERE lower(trim(username)) = lower(trim(?))
 		LIMIT 1`
@@ -126,7 +235,7 @@ func (s *UserService) GetUserByEmail(ctx context.Context, email string) (*User, 
 		return nil, fmt.Errorf("user not found")
 	}
 	const query = `
-		SELECT id, username, password_hash, email, full_name, is_admin, is_active, created_at, updated_at, oauth_issuer, oauth_subject
+		SELECT id, username, password_hash, email, full_name, is_admin, is_active, created_at, updated_at, oauth_issuer, oauth_subject, session_epoch
 		FROM users
 		WHERE lower(trim(email)) = lower(trim(?))
 		LIMIT 1`
@@ -141,7 +250,7 @@ func (s *UserService) GetUserByID(ctx context.Context, id int64) (*User, error) 
 	}
 
 	query := fmt.Sprintf(`
-		SELECT id, username, password_hash, email, full_name, is_admin, is_active, created_at, updated_at, oauth_issuer, oauth_subject 
+		SELECT id, username, password_hash, email, full_name, is_admin, is_active, created_at, updated_at, oauth_issuer, oauth_subject, session_epoch 
 		FROM users 
 		WHERE id = %d 
 		LIMIT 1
@@ -190,7 +299,7 @@ func (s *UserService) ListUsersFiltered(ctx context.Context, filters UserListFil
 		limit = 100
 	}
 
-	query := `SELECT id, username, password_hash, email, full_name, is_admin, is_active, created_at, updated_at, oauth_issuer, oauth_subject FROM users`
+	query := `SELECT id, username, password_hash, email, full_name, is_admin, is_active, created_at, updated_at, oauth_issuer, oauth_subject, session_epoch FROM users`
 	if len(where) > 0 {
 		query += " WHERE " + strings.Join(where, " AND ")
 	}
@@ -223,6 +332,10 @@ func (s *UserService) CreateUser(ctx context.Context, username, password, email,
 	if s.db == nil {
 		return 0, fmt.Errorf("settings db not available")
 	}
+	password = strings.TrimSpace(password)
+	if password == "" {
+		return 0, ErrEmptyPassword
+	}
 	if passwordhash.IsDefaultSipcapturePassword(password) {
 		return 0, passwordhash.ErrDefaultSipcapturePassword
 	}
@@ -232,9 +345,16 @@ func (s *UserService) CreateUser(ctx context.Context, username, password, email,
 		return 0, err
 	}
 
+	// A new account starts on an epoch of its own, so a session of a deleted
+	// account with the same name does not fit it.
+	epoch, err := newSessionEpoch()
+	if err != nil {
+		return 0, err
+	}
+
 	query := fmt.Sprintf(
-		`INSERT INTO users (username, password_hash, email, full_name, is_admin, is_active, created_at, updated_at)
-		 VALUES ('%s', '%s', '%s', '%s', %t, %t, current_timestamp, current_timestamp)
+		`INSERT INTO users (username, password_hash, email, full_name, is_admin, is_active, created_at, updated_at, session_epoch)
+		 VALUES ('%s', '%s', '%s', '%s', %t, %t, current_timestamp, current_timestamp, %d)
 		 RETURNING id`,
 		sqlvalidator.SafeString(username),
 		sqlvalidator.SafeString(passwordHash),
@@ -242,7 +362,9 @@ func (s *UserService) CreateUser(ctx context.Context, username, password, email,
 		sqlvalidator.SafeString(displayName),
 		isAdmin,
 		isActive,
+		epoch,
 	)
+	defer s.accounts.reset()
 
 	var id int64
 	queryRow := s.db.QueryRowContext
@@ -261,15 +383,46 @@ func (s *UserService) UpdateUser(ctx context.Context, id int64, email, password,
 		return false, fmt.Errorf("settings db not available")
 	}
 
+	// A new password, a changed admin flag and a changed active flag end the
+	// sessions issued before the change.
+	endSessions := password != nil
+	if isAdmin != nil || isActive != nil {
+		current, err := s.GetUserByID(ctx, id)
+		if err != nil {
+			if err.Error() == "user not found" {
+				return false, nil
+			}
+			return false, err
+		}
+		if isAdmin != nil && *isAdmin != current.IsAdmin {
+			endSessions = true
+		}
+		if isActive != nil && *isActive != current.IsActive {
+			endSessions = true
+		}
+		if isAdmin != nil && !*isAdmin && current.IsAdmin {
+			// The API tokens this account issued carry its admin rights.
+			if err := s.retireAPITokens(ctx, current.Username); err != nil {
+				return false, err
+			}
+		}
+	}
+
 	set := make([]string, 0)
 	if email != nil {
 		set = append(set, fmt.Sprintf("email = '%s'", sqlvalidator.SafeString(*email)))
 	}
 	if password != nil {
-		if passwordhash.IsDefaultSipcapturePassword(*password) {
+		// Authenticate trims what the user types, so the stored password is
+		// trimmed too. An empty one would let anybody in.
+		trimmed := strings.TrimSpace(*password)
+		if trimmed == "" {
+			return false, ErrEmptyPassword
+		}
+		if passwordhash.IsDefaultSipcapturePassword(trimmed) {
 			return false, passwordhash.ErrDefaultSipcapturePassword
 		}
-		passwordHash, err := passwordhash.Hash(*password)
+		passwordHash, err := passwordhash.Hash(trimmed)
 		if err != nil {
 			return false, err
 		}
@@ -288,6 +441,10 @@ func (s *UserService) UpdateUser(ctx context.Context, id int64, email, password,
 		return false, fmt.Errorf("no fields to update")
 	}
 	set = append(set, "updated_at = current_timestamp")
+	if endSessions {
+		set = append(set, bumpSessionEpoch)
+	}
+	defer s.accounts.reset()
 
 	query := fmt.Sprintf(
 		`UPDATE users SET %s WHERE id = %d RETURNING id`,
@@ -315,6 +472,18 @@ func (s *UserService) DeleteUser(ctx context.Context, id int64) (bool, error) {
 		return false, fmt.Errorf("settings db not available")
 	}
 
+	current, err := s.GetUserByID(ctx, id)
+	if err != nil {
+		if err.Error() == "user not found" {
+			return false, nil
+		}
+		return false, err
+	}
+	if err := s.retireAPITokens(ctx, current.Username); err != nil {
+		return false, err
+	}
+
+	defer s.accounts.reset()
 	query := fmt.Sprintf(`DELETE FROM users WHERE id = %d RETURNING id`, id)
 	var deletedID int64
 	queryRow := s.db.QueryRowContext
@@ -328,6 +497,35 @@ func (s *UserService) DeleteUser(ctx context.Context, id int64) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// retireAPITokens switches off the Auth-Token API tokens created by username.
+// A token keeps the name and the admin flag of its creator, so it would
+// otherwise outlive the account or its admin rights. The tokens stay listed
+// and an administrator can switch them back on.
+func (s *UserService) retireAPITokens(ctx context.Context, username string) error {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return nil
+	}
+	query := fmt.Sprintf(
+		`UPDATE auth_token SET active = 0 WHERE lower(trim(creator_guid)) = lower('%s') AND active <> 0`,
+		sqlvalidator.SafeString(username),
+	)
+	if _, err := s.db.ExecContext(ctx, query); err != nil {
+		return fmt.Errorf("switch off API tokens of %q: %w", username, err)
+	}
+	return nil
+}
+
+// CheckPassword reports whether password is the current password of user.
+func (s *UserService) CheckPassword(user *User, password string) bool {
+	if user == nil || password == "" {
+		return false
+	}
+	// Authenticate trims the password it is given, so accept the same form.
+	return s.verifyPassword(password, user.PasswordHash) ||
+		s.verifyPassword(strings.TrimSpace(password), user.PasswordHash)
 }
 
 // verifyPassword checks if password matches hash (bcrypt or legacy SHA-256 hex).
@@ -364,13 +562,17 @@ func scanUser(sc rowScanner) (*User, error) {
 		updatedAt    sql.NullTime
 		oauthIssuer  sql.NullString
 		oauthSubject sql.NullString
+		sessionEpoch sql.NullInt64
 	)
 	if err := sc.Scan(
 		&user.ID, &user.Username, &password, &email, &fullName, &isAdmin, &isActive, &createdAt, &updatedAt,
-		&oauthIssuer, &oauthSubject,
+		&oauthIssuer, &oauthSubject, &sessionEpoch,
 	); err != nil {
 		return nil, err
 	}
+	// NULL is a row written before the column existed, or by a path that
+	// does not set it. It reads as 0, like the tokens issued back then.
+	user.SessionEpoch = sessionEpoch.Int64
 	if password.Valid {
 		user.PasswordHash = password.String
 	}
@@ -476,16 +678,26 @@ func (s *UserService) writeOAuthIdentity(ctx context.Context, id int64, issuer, 
 		}
 	}
 
+	// Removing or replacing a link ends the sessions that were signed in
+	// through it. A first link leaves the sessions of the account alone.
+	epoch := ""
+	hadLink := strings.TrimSpace(current.OAuthSubject) != ""
+	sameLink := current.OAuthSubject == subject && NormalizeOAuthIssuer(current.OAuthIssuer) == issuer
+	if hadLink && !sameLink {
+		epoch = ", " + bumpSessionEpoch
+	}
+	defer s.accounts.reset()
+
 	var query string
 	if issuer == "" {
 		query = fmt.Sprintf(
-			`UPDATE users SET oauth_issuer = NULL, oauth_subject = NULL, updated_at = current_timestamp WHERE id = %d RETURNING id`,
-			id,
+			`UPDATE users SET oauth_issuer = NULL, oauth_subject = NULL, updated_at = current_timestamp%s WHERE id = %d RETURNING id`,
+			epoch, id,
 		)
 	} else {
 		query = fmt.Sprintf(
-			`UPDATE users SET oauth_issuer = '%s', oauth_subject = '%s', updated_at = current_timestamp WHERE id = %d RETURNING id`,
-			issuer, subject, id,
+			`UPDATE users SET oauth_issuer = '%s', oauth_subject = '%s', updated_at = current_timestamp%s WHERE id = %d RETURNING id`,
+			issuer, subject, epoch, id,
 		)
 	}
 	queryRow := s.db.QueryRowContext

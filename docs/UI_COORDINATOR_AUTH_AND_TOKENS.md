@@ -134,6 +134,8 @@ When a valid row is found, the request is treated as authenticated with a **synt
 
 Tokens support optional **expiry**, **call limits**, and **active** flag; the server increments usage on successful lookups.
 
+A token acts as the account that created it, with that account's admin flag at the time. It is refused while that account is disabled, and it is switched off (`active` false, still listed) when the account is deleted or loses admin rights. An administrator can switch it back on. A token cannot change the password or the email of its creator: those need `current_password`.
+
 **MCP module use case:** set `mcp.homer_auth_header` (e.g. `Auth-Token`) so `mcp.homer_token` holds one of these static, non-expiring secrets instead of a 24h JWT — avoids needing to redeploy Homer's config daily since Homer has no config hot-reload. See [MCP.md § Security](MCP.md#11-security).
 
 ### OAuth-only: CLI / scripts without password login

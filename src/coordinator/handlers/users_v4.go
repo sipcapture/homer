@@ -56,6 +56,9 @@ type UserPatchRequest struct {
 	UserGroup    *string `json:"user_group"`
 	OAuthIssuer  *string `json:"oauth_issuer"`
 	OAuthSubject *string `json:"oauth_subject"`
+	// CurrentPassword confirms a new password or a new email address when
+	// the caller edits their own account without admin rights.
+	CurrentPassword *string `json:"current_password"`
 }
 
 type UserV4 struct {
@@ -152,6 +155,9 @@ func (h *UsersHandler) V4UsersCreate(c echo.Context) error {
 		if err == passwordhash.ErrDefaultSipcapturePassword {
 			return writeError(c, http.StatusBadRequest, "Bad Request", "Choose a password other than the historical default")
 		}
+		if errors.Is(err, services.ErrEmptyPassword) {
+			return writeError(c, http.StatusBadRequest, "Bad Request", "Password must not be empty")
+		}
 		return writeError(c, http.StatusInternalServerError, "Server Error", "Failed to create user")
 	}
 	if strings.TrimSpace(req.OAuthIssuer) != "" {
@@ -237,6 +243,22 @@ func (h *UsersHandler) V4UsersUpdate(c echo.Context) error {
 		isAdminValue = &admin
 	}
 
+	// An administrator can reset any password. Everyone else is editing their
+	// own account here and has to prove they know its password.
+	if !adminCaller {
+		self, err := h.userService.GetUserByID(c.Request().Context(), userID)
+		if err != nil || self == nil {
+			return writeError(c, http.StatusNotFound, "Not Found", "User not found")
+		}
+		current := ""
+		if req.CurrentPassword != nil {
+			current = *req.CurrentPassword
+		}
+		if status, detail := confirmCurrentPassword(h.userService, self, req.Email, req.Password, current); status != 0 {
+			return writeError(c, status, http.StatusText(status), detail)
+		}
+	}
+
 	updated, err := h.userService.UpdateUser(c.Request().Context(), userID, req.Email, req.Password, req.Name, isAdminValue, req.Enabled)
 	if err != nil {
 		if err.Error() == "no fields to update" && !linkRequested {
@@ -245,6 +267,9 @@ func (h *UsersHandler) V4UsersUpdate(c echo.Context) error {
 		if err.Error() != "no fields to update" {
 			if err == passwordhash.ErrDefaultSipcapturePassword {
 				return writeError(c, http.StatusBadRequest, "Bad Request", "Choose a password other than the historical default")
+			}
+			if errors.Is(err, services.ErrEmptyPassword) {
+				return writeError(c, http.StatusBadRequest, "Bad Request", "Password must not be empty")
 			}
 			return writeError(c, http.StatusInternalServerError, "Server Error", "Failed to update user")
 		}

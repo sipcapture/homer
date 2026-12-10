@@ -100,6 +100,7 @@ export default function ProfilePanel({
 }: ProfilePanelProps) {
   const [email, setEmail] = useState(me?.email || '')
   const [password, setPassword] = useState('')
+  const [currentPassword, setCurrentPassword] = useState('')
   const [status, setStatus] = useState('')
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
@@ -124,14 +125,24 @@ export default function ProfilePanel({
     setError('')
     try {
       const payload: Record<string, string> = {}
-      if (email.trim()) payload.email = email.trim()
-      if (password.trim()) payload.password = password
+      const nextEmail = email.trim()
+      const emailChanged = nextEmail !== '' && nextEmail.toLowerCase() !== (me?.email || '').trim().toLowerCase()
+      if (emailChanged) payload.email = nextEmail
+      if (password.trim()) payload.password = password.trim()
       if (!Object.keys(payload).length) {
         setError('Nothing to update')
         return
       }
+      // The server asks for the current password before it changes the
+      // password or the email address, so a borrowed session cannot.
+      if (!currentPassword) {
+        setError('Enter your current password to change the email or the password')
+        return
+      }
+      payload.current_password = currentPassword
       await apiPatch('/me', payload)
       setPassword('')
+      setCurrentPassword('')
       setStatus('Profile updated')
       onRefresh?.()
     } catch (err) {
@@ -225,8 +236,24 @@ export default function ProfilePanel({
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Leave blank to keep current"
+              autoComplete="new-password"
               disabled={readOnly}
             />
+          </div>
+          <div className="grid gap-2">
+            <Label htmlFor="profile-current-password">Current password</Label>
+            <Input
+              id="profile-current-password"
+              type="password"
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              placeholder="Required to change the email or the password"
+              autoComplete="current-password"
+              disabled={readOnly}
+            />
+            <p className="text-xs text-muted-foreground">
+              Changing the password signs out your other sessions.
+            </p>
           </div>
           {readOnly && (
             <p className="text-sm text-muted-foreground">

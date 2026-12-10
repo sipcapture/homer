@@ -184,7 +184,7 @@ func TestV4PatchMe_UpdatesPasswordAndEmail(t *testing.T) {
 	h, userSvc := newTestAuthHandlerWithUsers(t)
 	e := echo.New()
 
-	body := `{"email":"new@example.com","password":"newsecret"}`
+	body := `{"email":"new@example.com","password":"newsecret","current_password":"testpass"}`
 	req := httptest.NewRequest(http.MethodPatch, "/api/v4/me", strings.NewReader(body))
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	rec := httptest.NewRecorder()
@@ -417,7 +417,7 @@ func (f ldapDirectoryFake) Authenticate(context.Context, string, string) (*servi
 
 func setLDAPJWT(t *testing.T, c echo.Context, h *AuthHandler, username string) {
 	t.Helper()
-	tokenStr, _, err := h.generateSessionToken(username, false, false, services.AuthSourceLDAP, "uid=admin,ou=people,dc=example,dc=com")
+	tokenStr, _, err := h.generateSessionToken(context.Background(), username, false, false, services.AuthSourceLDAP, "uid=admin,ou=people,dc=example,dc=com")
 	if err != nil {
 		t.Fatal(err)
 	}

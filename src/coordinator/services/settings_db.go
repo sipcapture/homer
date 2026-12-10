@@ -93,7 +93,8 @@ func EnsureSettingsSchema(db *sql.DB) error {
 			created_at TIMESTAMP,
 			updated_at TIMESTAMP,
 			oauth_issuer VARCHAR,
-			oauth_subject VARCHAR
+			oauth_subject VARCHAR,
+			session_epoch BIGINT
 		)`,
 		fmt.Sprintf(`CREATE SEQUENCE IF NOT EXISTS %s`, userPreferencesSeq),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
@@ -287,6 +288,7 @@ func settingsUsersOptionalColumns() []string {
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name VARCHAR`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS oauth_issuer VARCHAR`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS oauth_subject VARCHAR`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS session_epoch BIGINT`,
 	}
 }
 

@@ -105,7 +105,7 @@ func TestV4UsersUpdate_NonAdminCanUpdateOwnEmail(t *testing.T) {
 	h, auth, userID := newTestUsersHandler(t)
 	e := echo.New()
 
-	body := `{"email":"alice-new@example.com"}`
+	body := `{"email":"alice-new@example.com","current_password":"secret"}`
 	req := httptest.NewRequest(http.MethodPatch, "/api/v4/users/"+strconv.FormatInt(userID, 10), strings.NewReader(body))
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	rec := httptest.NewRecorder()

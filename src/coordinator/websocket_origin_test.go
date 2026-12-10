@@ -5,6 +5,7 @@
 package coordinator
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -15,10 +16,13 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/sipcapture/homer-core/src/config"
 	"github.com/sipcapture/homer-core/src/coordinator/handlers"
+	"github.com/sipcapture/homer-core/src/coordinator/services"
 )
 
 // newAuthTestCoordinator returns a coordinator on a temporary settings DB and
 // a signed session JWT for user "admin".
+const testAdminPassword = "correct horse battery staple"
+
 func newAuthTestCoordinator(t *testing.T) (*Coordinator, string) {
 	t.Helper()
 	const secret = "test-secret-at-least-32-bytes-long!!"
@@ -36,15 +40,32 @@ func newAuthTestCoordinator(t *testing.T) (*Coordinator, string) {
 			_ = c.settingsDB.Close()
 		}
 	})
+	return c, newTestAdminSession(t, c, secret)
+}
+
+// newTestAdminSession creates the local account "admin" and returns a signed
+// session JWT for it. A session is accepted only while its account exists, so
+// the token belongs to a real row and carries that row's session epoch.
+func newTestAdminSession(t *testing.T, c *Coordinator, secret string) string {
+	t.Helper()
+	users := services.NewUserService(c.settingsDB)
+	if _, err := users.CreateUser(context.Background(), "admin", testAdminPassword, "", "", true, true); err != nil {
+		t.Fatalf("create admin: %v", err)
+	}
+	admin, err := users.GetUserByUsername(context.Background(), "admin")
+	if err != nil {
+		t.Fatalf("load admin: %v", err)
+	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, &handlers.JWTClaims{
-		Username: "admin",
-		Admin:    true,
+		Username:     "admin",
+		Admin:        true,
+		SessionEpoch: admin.SessionEpoch,
 	})
 	signed, err := token.SignedString([]byte(secret))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return c, signed
+	return signed
 }
 
 // The WebSocket routes are GETs, so the cookie CSRF check that guards writes
