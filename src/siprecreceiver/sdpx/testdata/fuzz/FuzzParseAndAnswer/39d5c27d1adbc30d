@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("m=0 0 0 0\na=label:\r0")
