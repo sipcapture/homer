@@ -23,6 +23,9 @@ import (
 )
 
 func (h *HEP) parseHEP(packet []byte) error {
+	if len(packet) < 6 {
+		return fmt.Errorf("HEP packet must be >= 6 byte long but is %d", len(packet))
+	}
 	length := binary.BigEndian.Uint16(packet[4:6])
 	if int(length) != len(packet) {
 		return fmt.Errorf("HEP packet length is %d but should be %d", len(packet), length)
@@ -123,7 +126,19 @@ func (h *HEP) parseHEP(packet []byte) error {
 	return nil
 }
 
+// HEPv1 and HEPv2 header sizes: 8 bytes of version, length, family, protocol
+// and ports, then two addresses, then for HEPv2 a 10-byte timestamp and
+// capture id.
+const (
+	hep2FixedLen     = 8
+	hep2FamilyIPv6   = 10
+	hep2TimestampLen = 10
+)
+
 func (h *HEP) parseHEP2(packet []byte) error {
+	if len(packet) < hep2FixedLen {
+		return fmt.Errorf("HEPv1/v2 packet must be >= %d byte long but is %d", hep2FixedLen, len(packet))
+	}
 
 	h.ProtoString = "sip"
 	h.ProtoType = 1
@@ -134,17 +149,28 @@ func (h *HEP) parseHEP2(packet []byte) error {
 	h.Protocol = uint32(packet[3])
 	h.SrcPort = uint32(binary.BigEndian.Uint16(packet[4:6]))
 	h.DstPort = uint32(binary.BigEndian.Uint16(packet[6:8]))
-	totalLen := 8
 
-	if family == 10 {
-		h.SrcIP = ipv6BytesToString(packet[8:24])
-		h.DstIP = ipv6BytesToString(packet[24:40])
-		totalLen += 32
-	} else {
-		h.SrcIP = ipv4BytesToString(packet[8:12])
-		h.DstIP = ipv4BytesToString(packet[12:16])
-		totalLen += 8
+	addrLen := 4
+	if family == hep2FamilyIPv6 {
+		addrLen = 16
 	}
+	headerLen := hep2FixedLen + 2*addrLen
+	if h.Version == 2 {
+		headerLen += hep2TimestampLen
+	}
+	if len(packet) < headerLen {
+		return fmt.Errorf("HEPv%d header is %d byte long but the packet is %d", h.Version, headerLen, len(packet))
+	}
+
+	totalLen := hep2FixedLen
+	if family == hep2FamilyIPv6 {
+		h.SrcIP = ipv6BytesToString(packet[totalLen : totalLen+addrLen])
+		h.DstIP = ipv6BytesToString(packet[totalLen+addrLen : totalLen+2*addrLen])
+	} else {
+		h.SrcIP = ipv4BytesToString(packet[totalLen : totalLen+addrLen])
+		h.DstIP = ipv4BytesToString(packet[totalLen+addrLen : totalLen+2*addrLen])
+	}
+	totalLen += 2 * addrLen
 
 	if h.Version == 2 {
 		h.Tsec = binary.BigEndian.Uint32(packet[totalLen:(totalLen + 4)])
