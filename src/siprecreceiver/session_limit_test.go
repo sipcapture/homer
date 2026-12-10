@@ -65,7 +65,9 @@ func TestIdleSessionsMakeRoom(t *testing.T) {
 	s := newSessionTestServer(10)
 	start := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	for i := 0; i < 10; i++ {
-		s.admit(fmt.Sprintf("call-%d", i), "tag", true, nil, nil, start)
+		id := fmt.Sprintf("call-%d", i)
+		s.admit(id, "tag", true, nil, nil, start)
+		s.touchAt(id, start, true) // the ACK came: a recording in progress
 	}
 
 	almost := start.Add(sessionIdleTimeout - time.Minute)
@@ -86,7 +88,7 @@ func TestIdleSessionsMakeRoom(t *testing.T) {
 		t.Fatalf("%d dialogs left for dropped sessions", len(s.dialogs))
 	}
 
-	// A full table is searched at most once a minute, not for every INVITE.
+	// A full table is searched once per sessionSweepInterval, not for every INVITE.
 	for i := 0; i < 8; i++ {
 		s.admit(fmt.Sprintf("fill-%d", i), "tag", true, nil, nil, later)
 	}
@@ -159,5 +161,50 @@ func TestRequestWithoutCallID(t *testing.T) {
 	req.AppendHeader(&id)
 	if got := requestCallID(req); got != "abc@host" {
 		t.Fatalf("Call-ID: %q", got)
+	}
+}
+
+// TestUnconfirmedSessionsGiveWayOnAFullTable: a session whose INVITE was never
+// acknowledged is a stray INVITE or a dead peer. Kept for a day, as many of
+// them as the table has places turned every recording away for that day.
+func TestUnconfirmedSessionsGiveWayOnAFullTable(t *testing.T) {
+	s := newSessionTestServer(10)
+	start := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	// Two recordings in progress, then INVITEs that are never acknowledged.
+	for _, id := range []string{"live-1", "live-2"} {
+		if _, status := s.admit(id, "tag", true, nil, nil, start); status != 0 {
+			t.Fatalf("%s: status %d", id, status)
+		}
+		s.touchAt(id, start, true)
+	}
+	for i := 0; i < 8; i++ {
+		if _, status := s.admit(fmt.Sprintf("stray-%d", i), "tag", true, nil, nil, start); status != 0 {
+			t.Fatalf("stray-%d: status %d", i, status)
+		}
+	}
+
+	// Inside the time an ACK may take, the table is simply full.
+	if _, status := s.admit("early", "tag", true, nil, nil, start.Add(30*time.Second)); status != 503 {
+		t.Fatalf("INVITE on a full table: status %d want 503", status)
+	}
+
+	// After it, the unacknowledged ones go and the recordings stay.
+	later := start.Add(sessionUnconfirmedTimeout + sessionSweepInterval)
+	if _, status := s.admit("new-recording", "tag", true, nil, nil, later); status != 0 {
+		t.Fatalf("INVITE after the stray ones timed out: status %d", status)
+	}
+	for _, id := range []string{"live-1", "live-2"} {
+		if s.sessions[id] == nil {
+			t.Errorf("%s was dropped although it was acknowledged", id)
+		}
+	}
+	if n := len(s.sessions); n != 3 {
+		t.Errorf("%d sessions kept, want the two recordings and the new one", n)
+	}
+
+	// A re-INVITE does not make an acknowledged session unconfirmed again.
+	if sess, _ := s.admit("live-1", "tag", true, nil, nil, later); sess == nil || !sess.confirmed {
+		t.Error("re-INVITE lost the acknowledgement of the session")
 	}
 }

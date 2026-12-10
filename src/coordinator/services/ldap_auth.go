@@ -60,14 +60,14 @@ func (s *LDAPAuthService) Authenticate(ctx context.Context, username, password s
 
 	conn, err := s.dial(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrAuthBackendUnavailable, err)
 	}
 	defer conn.Close()
 
 	if !s.cfg.Anonymous {
 		if s.cfg.BindDN != "" && s.cfg.BindPassword != "" {
 			if err := conn.Bind(s.cfg.BindDN, s.cfg.BindPassword); err != nil {
-				return nil, fmt.Errorf("ldap bind (service account): %w", err)
+				return nil, fmt.Errorf("%w: ldap bind (service account): %v", ErrAuthBackendUnavailable, err)
 			}
 		}
 
@@ -81,7 +81,7 @@ func (s *LDAPAuthService) Authenticate(ctx context.Context, username, password s
 			nil,
 		))
 		if err != nil {
-			return nil, fmt.Errorf("ldap user search: %w", err)
+			return nil, fmt.Errorf("%w: ldap user search: %v", ErrAuthBackendUnavailable, err)
 		}
 		if len(sr.Entries) < 1 {
 			return nil, fmt.Errorf("invalid credentials")

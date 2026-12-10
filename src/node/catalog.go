@@ -404,11 +404,7 @@ func (t *DuckLakeTable) Scan(ctx context.Context, opts *catalog.ScanOptions) (ar
 	t.mu.Unlock()
 
 	// Build UNION ALL query across all volumes
-	limit := 0
-	if opts != nil && opts.Limit > 0 {
-		limit = int(opts.Limit)
-	}
-	query := t.buildUnionQuery("*", limit)
+	query := t.buildUnionQuery("*", scanRowLimit(opts))
 
 	if query == "" {
 		return nil, fmt.Errorf("no volumes available for table %s", t.name)
@@ -430,6 +426,20 @@ func (t *DuckLakeTable) Scan(ctx context.Context, opts *catalog.ScanOptions) (ar
 	}
 
 	return array.NewRecordReader(schema, records)
+}
+
+// scanBatchRows is the number of rows rowsToRecords reads before it stops.
+const scanBatchRows = 10000
+
+// scanRowLimit is the LIMIT of a table scan. A scan never returned more than
+// scanBatchRows rows, but it asked the engine for the whole table, and the
+// driver has DuckDB build the whole result before the first row is read: a
+// scan of a large table cost its size in memory for the rows it then dropped.
+func scanRowLimit(opts *catalog.ScanOptions) int {
+	if opts != nil && opts.Limit > 0 && opts.Limit < scanBatchRows {
+		return int(opts.Limit)
+	}
+	return scanBatchRows
 }
 
 // rowsToRecords converts SQL rows to Arrow records
@@ -470,8 +480,8 @@ func (t *DuckLakeTable) rowsToRecords(rows *sql.Rows, schema *arrow.Schema) ([]a
 		}
 		rowCount++
 
-		// Create batches of 10000 rows
-		if rowCount >= 10000 {
+		// One batch of scanBatchRows rows is all a scan returns.
+		if rowCount >= scanBatchRows {
 			break
 		}
 	}

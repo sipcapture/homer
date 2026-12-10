@@ -120,7 +120,7 @@ func (h *AuthHandler) V4CreateSession(c echo.Context) error {
 	}
 	user, authErr := h.authenticatePasswordWithFallback(c.Request().Context(), req.Username, req.Password, authType)
 	if authErr != nil || user == nil {
-		h.logins.failed(req.Username, c.RealIP())
+		h.loginFailed(c, req.Username, authErr)
 		return writeError(c, http.StatusUnauthorized, "Unauthorized", "Invalid credentials")
 	}
 	h.logins.succeeded(req.Username, c.RealIP())

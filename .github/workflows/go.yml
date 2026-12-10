@@ -100,8 +100,19 @@ jobs:
         with:
           submodules: true
 
+      # The package mirrors of a runner sometimes do not answer: apt-get update
+      # then succeeds with an empty list and the install finds no packages.
       - name: Install test requirements
-        run: sudo apt-get update && sudo apt-get install -y build-essential ca-certificates libluajit-5.1-dev curl
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install -y build-essential ca-certificates libluajit-5.1-dev curl; then
+              exit 0
+            fi
+            echo "package install failed (attempt $attempt), retrying in 20 s"
+            sleep 20
+          done
+          exit 1
 
       - name: Set up Go
         uses: actions/setup-go@v6

@@ -6,9 +6,14 @@ package handlers
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/labstack/echo/v4"
+	"github.com/sipcapture/homer-core/src/coordinator/services"
 )
 
 func newTestThrottle(max int) (*loginThrottle, *time.Time) {
@@ -160,5 +165,70 @@ func TestLoginThrottleMemoryIsBounded(t *testing.T) {
 	th.failed("admin", "198.51.100.7")
 	if n := len(th.entries); n != 3 {
 		t.Fatalf("%d counters after the window, want 3", n)
+	}
+}
+
+// TestLoginThrottleUsernameLimitSparesAKnownClient: the limit of a username
+// across all clients is reached by anyone who fails for that name from a few
+// addresses. The owner, at a client that logged in before, must still get in.
+func TestLoginThrottleUsernameLimitSparesAKnownClient(t *testing.T) {
+	th, now := newTestThrottle(3)
+	const home = "198.51.100.7"
+
+	th.succeeded("admin", home)
+
+	// 3 addresses, 3 failures each: the username limit (3 x 3) is reached.
+	for a := 0; a < 3; a++ {
+		for i := 0; i < 3; i++ {
+			th.failed("admin", fmt.Sprintf("203.0.113.%d", a+1))
+		}
+	}
+	if th.retryAfter("admin", "203.0.113.99") == 0 {
+		t.Fatal("a new client is not refused after the username limit")
+	}
+	if wait := th.retryAfter("admin", home); wait != 0 {
+		t.Fatalf("the client that logged in before is refused for %v", wait)
+	}
+
+	// The known client still has its own limit against the account.
+	for i := 0; i < 3; i++ {
+		th.failed("admin", home)
+	}
+	if th.retryAfter("admin", home) == 0 {
+		t.Fatal("a known client may guess without limit")
+	}
+
+	// It is known for this account only, and not for ever.
+	if th.retryAfter("alice", home) != 0 {
+		t.Fatal("unrelated account refused")
+	}
+	*now = now.Add(loginKnownClient + time.Second)
+	for a := 0; a < 3; a++ {
+		for i := 0; i < 3; i++ {
+			th.failed("admin", fmt.Sprintf("203.0.113.%d", a+1))
+		}
+	}
+	if th.retryAfter("admin", home) == 0 {
+		t.Fatal("the client is still known after loginKnownClient")
+	}
+}
+
+// TestLoginFailedDoesNotCountAnOutage: when the directory or the user
+// database does not answer, nobody learns whether the password was right, so
+// the attempt must not bring the account closer to its limit.
+func TestLoginFailedDoesNotCountAnOutage(t *testing.T) {
+	h := &AuthHandler{logins: newLoginThrottle(1)}
+	e := echo.New()
+	c := e.NewContext(httptest.NewRequest(http.MethodPost, "/api/v4/auth/sessions", nil), httptest.NewRecorder())
+
+	for i := 0; i < 5; i++ {
+		h.loginFailed(c, "alice", fmt.Errorf("%w: dial tcp: connection refused", services.ErrAuthBackendUnavailable))
+	}
+	if wait := h.logins.retryAfter("alice", c.RealIP()); wait != 0 {
+		t.Fatalf("an outage locked the account for %v", wait)
+	}
+	h.loginFailed(c, "alice", fmt.Errorf("invalid credentials"))
+	if h.logins.retryAfter("alice", c.RealIP()) == 0 {
+		t.Fatal("a wrong password is not counted")
 	}
 }

@@ -30,6 +30,12 @@ const (
 	loginClientFactor   = 10
 	// loginThrottleEntries bounds the memory of the counters.
 	loginThrottleEntries = 100000
+	// loginKnownClient is how long a client that logged in to an account is
+	// remembered for it. The limit of a username across all clients does not
+	// hold such a client back: without that, anyone who can reach the login
+	// could keep an account locked by failing for its name from a few
+	// addresses, and the owner would be refused with the right password.
+	loginKnownClient = 30 * 24 * time.Hour
 )
 
 // loginThrottle counts failed password attempts and refuses further ones for
@@ -113,7 +119,12 @@ func (t *loginThrottle) retryAfter(username, ip string) time.Duration {
 	var wait time.Duration
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for _, c := range t.counters(username, ip) {
+	counters := t.counters(username, ip)
+	known := t.knownLocked(username, ip, now)
+	for i, c := range counters {
+		if i == usernameCounter && known {
+			continue
+		}
 		f, ok := t.entries[c.key]
 		if !ok {
 			continue
@@ -127,6 +138,28 @@ func (t *loginThrottle) retryAfter(username, ip string) time.Duration {
 		}
 	}
 	return wait
+}
+
+// usernameCounter is the place of the username counter in counters.
+const usernameCounter = 1
+
+func knownClientKey(username, ip string) [16]byte {
+	return loginKey('k', strings.ToLower(strings.TrimSpace(username)), loginClient(ip))
+}
+
+// knownLocked reports whether this client logged in to username within
+// loginKnownClient. Called with the lock held.
+func (t *loginThrottle) knownLocked(username, ip string, now time.Time) bool {
+	key := knownClientKey(username, ip)
+	f, ok := t.entries[key]
+	if !ok {
+		return false
+	}
+	if !now.Before(f.until) {
+		delete(t.entries, key)
+		return false
+	}
+	return true
 }
 
 // failed records one failed password attempt.
@@ -150,16 +183,23 @@ func (t *loginThrottle) failed(username, ip string) {
 	}
 }
 
-// succeeded forgets the failures of this client against this username. The
-// counters for the username and for the client alone are kept: a guesser who
-// owns an account must not reset them by logging in to it between guesses.
+// succeeded forgets the failures of this client against this username and
+// remembers the client for the account. The counters for the username and for
+// the client alone are kept: a guesser who owns an account must not reset them
+// by logging in to it between guesses.
 func (t *loginThrottle) succeeded(username, ip string) {
 	if t == nil || t.max < 0 {
 		return
 	}
+	now := t.now()
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	delete(t.entries, t.counters(username, ip)[0].key)
-	t.mu.Unlock()
+	key := knownClientKey(username, ip)
+	if _, ok := t.entries[key]; !ok && len(t.entries) >= loginThrottleEntries {
+		t.makeRoom(now)
+	}
+	t.entries[key] = loginFailures{until: now.Add(loginKnownClient)}
 }
 
 // makeRoom drops expired counters and, if the map is still full, a tenth of
