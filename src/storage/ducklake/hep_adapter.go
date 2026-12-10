@@ -84,16 +84,43 @@ func fastDuckDate(ts time.Time) time.Time {
 	return d
 }
 
+// packetValueCacheMax bounds the caches below. Their keys (capture node ID,
+// HEP version, protocol type) are read from the packet, and the HEP
+// listeners take packets from anyone: without a bound a sender who counts
+// through the 32 bits of the node ID grows the process until it is killed.
+const packetValueCacheMax = 4096
+
+// packetValueCache remembers a value per key taken from a packet. Once it
+// holds packetValueCacheMax keys it stops taking new ones; the caller then
+// builds the value each time, which is what it did before it was cached.
+type packetValueCache struct {
+	m sync.Map
+	n atomic.Int64
+}
+
+func (c *packetValueCache) load(key uint32) (any, bool) {
+	return c.m.Load(key)
+}
+
+func (c *packetValueCache) store(key uint32, value any) {
+	if c.n.Load() >= packetValueCacheMax {
+		return
+	}
+	if _, loaded := c.m.LoadOrStore(key, value); !loaded {
+		c.n.Add(1)
+	}
+}
+
 // nodeIDCache caches strconv.FormatUint results for NodeID values.
 // Typically there are only 1-5 distinct NodeIDs.
-var nodeIDCache sync.Map // uint32 -> string
+var nodeIDCache packetValueCache // uint32 -> string
 
 func fastNodeID(id uint32) string {
-	if v, ok := nodeIDCache.Load(id); ok {
+	if v, ok := nodeIDCache.load(id); ok {
 		return v.(string)
 	}
 	s := strconv.FormatUint(uint64(id), 10)
-	nodeIDCache.Store(id, s)
+	nodeIDCache.store(id, s)
 	return s
 }
 
@@ -580,10 +607,10 @@ func appendSIPExtraFields(b *[]byte, first *bool, hep *decoder.HEP) {
 }
 
 // sipVersionOnlyCache caches {"version":N} for SIP when no optional fields are set.
-var sipVersionOnlyCache sync.Map // uint32 version -> json.RawMessage
+var sipVersionOnlyCache packetValueCache // uint32 version -> json.RawMessage
 
 func cachedSIPVersionOnlyJSON(version uint32) json.RawMessage {
-	if v, ok := sipVersionOnlyCache.Load(version); ok {
+	if v, ok := sipVersionOnlyCache.load(version); ok {
 		return v.(json.RawMessage)
 	}
 	bp := sbPool.Get().(*[]byte)
@@ -595,7 +622,7 @@ func cachedSIPVersionOnlyJSON(version uint32) json.RawMessage {
 	m := json.RawMessage(string(b))
 	*bp = b
 	sbPool.Put(bp)
-	sipVersionOnlyCache.Store(version, m)
+	sipVersionOnlyCache.store(version, m)
 	return m
 }
 
@@ -700,8 +727,10 @@ func buildExtraJSON(hep *decoder.HEP) string {
 }
 
 // simpleExtraCache caches {"version":N,"proto_type":M} for non-SIP packets.
-// Keyed by version<<16 | protoType (both fit in 16 bits for known HEP protos).
-var simpleExtraCache sync.Map // uint32 -> json.RawMessage
+// Keyed by version<<16 | protoType. Only values that fit in 16 bits are
+// cached: the protobuf encoding carries 32 bits for the version, and two
+// versions that differ above bit 15 would share a key and one JSON text.
+var simpleExtraCache packetValueCache // uint32 -> json.RawMessage
 
 // buildSimpleExtraJSONCell builds a minimal extra JSON cell for non-SIP packets.
 // Result is cached by version|proto_type when there is no distinct HEP NodeName.
@@ -711,9 +740,12 @@ var simpleExtraCache sync.Map // uint32 -> json.RawMessage
 func buildSimpleExtraJSONCell(hep *decoder.HEP) json.RawMessage {
 	nodeName := effectiveNodeName(hep)
 	if nodeName == "" {
-		key := uint32(hep.Version)<<16 | (hep.ProtoType & 0xffff)
-		if v, ok := simpleExtraCache.Load(key); ok {
-			return v.(json.RawMessage)
+		cacheable := hep.Version <= 0xffff && hep.ProtoType <= 0xffff
+		key := hep.Version<<16 | hep.ProtoType
+		if cacheable {
+			if v, ok := simpleExtraCache.load(key); ok {
+				return v.(json.RawMessage)
+			}
 		}
 		bp := sbPool.Get().(*[]byte)
 		b := (*bp)[:0]
@@ -725,7 +757,9 @@ func buildSimpleExtraJSONCell(hep *decoder.HEP) json.RawMessage {
 		m := json.RawMessage(string(b))
 		*bp = b
 		sbPool.Put(bp)
-		simpleExtraCache.Store(key, m)
+		if cacheable {
+			simpleExtraCache.store(key, m)
+		}
 		return m
 	}
 
