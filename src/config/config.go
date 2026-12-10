@@ -406,6 +406,15 @@ type CoordinatorConfig struct {
 	// Populated automatically from Storage/Node config at startup — no need to set manually.
 	LakeName string `json:"lake_name" mapstructure:"lake_name" default:"homer_lake"`
 
+	// RawSQL says who may send SQL of their own: "admin" (default) or "all".
+	// It covers POST /api/v4/query, the sql field of the v1/v3 search, statistics
+	// rawquery, SQL written by the LLM for /api/v4/mcp/query, and function
+	// calls outside a short list in the select, group_by and order_by of a
+	// search. The SQL validator is a list of things to refuse; each gap found
+	// in it was open to every account. With "admin" a gap is open to
+	// administrators, who can change the configuration anyway.
+	RawSQL string `json:"raw_sql" mapstructure:"raw_sql" default:"admin"`
+
 	// QueryTimeoutSec is the HTTP timeout for queries to nodes (default: 30).
 	// Health checks use a separate 5s timeout.
 	QueryTimeoutSec int `json:"query_timeout_sec" mapstructure:"query_timeout_sec" default:"30"`
