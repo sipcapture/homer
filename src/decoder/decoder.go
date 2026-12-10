@@ -240,6 +240,10 @@ func (h *HEP) parse(packet []byte) error {
 			hepV3Enable, hepV2Enable, protobufEnable)
 	}
 
+	if h.ProtoType > maxProtoType {
+		return fmt.Errorf("protocol type %d is outside the HEP range 0..%d", h.ProtoType, maxProtoType)
+	}
+
 	h.sanitizeHEPTimestamp(time.Now())
 
 	h.normPayload()
@@ -291,6 +295,12 @@ func (h *HEP) parse(packet []byte) error {
 
 	return nil
 }
+
+// maxProtoType is the largest protocol type a packet may carry. HEPv3 has
+// one byte for it (chunk 0x000b), the protobuf encoding 32 bits. Storage
+// keeps a table, two buffer tables and a batch per protocol type, created on
+// the first packet, so a sender must not be able to name four billion of them.
+const maxProtoType = 255
 
 // ntpUnixOffset is seconds between NTP epoch (1900-01-01) and Unix epoch (1970-01-01).
 const ntpUnixOffset uint32 = 2208988800
