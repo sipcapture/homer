@@ -6,7 +6,6 @@ import "testing"
 // user, so only the PRAGMA statements that report something may pass.
 func TestRawSQLPragmaIsReadOnly(t *testing.T) {
 	allowed := []string{
-		"PRAGMA database_list",
 		"pragma show_tables",
 		"PRAGMA show_tables_expanded",
 		"PRAGMA show_databases",
@@ -45,15 +44,17 @@ func TestRawSQLPragmaIsReadOnly(t *testing.T) {
 		`PRAGMA "memory_limit"='64MB'`,
 		"PRAGMA /* x */ memory_limit = '64MB'",
 		"PRAGMA\tMEMORY_LIMIT='64MB'",
+		// Its file column is the catalog DSN, with the PostgreSQL password.
+		"PRAGMA database_list",
 		// A read-only name does not make the assignment form acceptable.
 		"PRAGMA table_info = 'hep_proto_1_call'",
-		"PRAGMA database_list = 1",
+		"PRAGMA show_databases = 1",
 		"PRAGMA table_info('t') = 1",
 		"PRAGMA table_info(1 + 1)",
 		"PRAGMA table_info((SELECT 1))",
 		"PRAGMA table_info('t'",
 		"PRAGMA",
-		"PRAGMA 'database_list'",
+		"PRAGMA 'show_tables'",
 	}
 	for _, sql := range refused {
 		if err := ValidateRawSQL(sql); err == nil {
