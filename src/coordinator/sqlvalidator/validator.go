@@ -348,8 +348,66 @@ func ValidateRawSQL(sql string) error {
 	if first.kind != tkIdent || !allowedStatementStarts[first.upper] {
 		return fmt.Errorf("query must start with SELECT, WITH, SHOW, DESCRIBE, EXPLAIN, or PRAGMA (got %q)", first.value)
 	}
+	if first.upper == "PRAGMA" {
+		if err := requireReadOnlyPragma(tokens); err != nil {
+			return err
+		}
+	}
 
 	return rejectSQLHazards(tokens, nil)
+}
+
+// readOnlyPragmas are the PRAGMA statements raw SQL may run. Each one only
+// reports catalog or build information.
+//
+// Every other PRAGMA is a setting. `PRAGMA memory_limit='64MB'` and
+// `PRAGMA threads=1` change the whole DuckDB instance until the node restarts.
+// `PRAGMA enable_profiling` with `PRAGMA profiling_output='<path>'` makes each
+// later query on that connection write a profile to <path>: without the query
+// sandbox that overwrites any file the node can write, and with it every later
+// query on the connection fails.
+var readOnlyPragmas = map[string]bool{
+	"COLLATIONS":           true,
+	"DATABASE_LIST":        true,
+	"DATABASE_SIZE":        true,
+	"FUNCTIONS":            true,
+	"METADATA_INFO":        true,
+	"PLATFORM":             true,
+	"SHOW_DATABASES":       true,
+	"SHOW_TABLES":          true,
+	"SHOW_TABLES_EXPANDED": true,
+	"STORAGE_INFO":         true,
+	"TABLE_INFO":           true,
+	"USER_AGENT":           true,
+	"VERSION":              true,
+}
+
+// requireReadOnlyPragma accepts `PRAGMA <name>` and `PRAGMA <name>(<args>)`
+// for the names in readOnlyPragmas, with table names as the only arguments.
+// The assignment form (`PRAGMA <name> = <value>`) is never accepted.
+func requireReadOnlyPragma(tokens []token) error {
+	if len(tokens) < 2 || tokens[1].kind != tkIdent || !readOnlyPragmas[tokens[1].upper] {
+		name := ""
+		if len(tokens) > 1 {
+			name = tokens[1].value
+		}
+		return fmt.Errorf("PRAGMA %q is not allowed (only read-only PRAGMA statements such as database_list, show_tables and table_info)", name)
+	}
+	rest := tokens[2:]
+	if len(rest) == 0 {
+		return nil
+	}
+	if len(rest) < 2 || rest[0].kind != tkLParen || rest[len(rest)-1].kind != tkRParen {
+		return fmt.Errorf("PRAGMA %s takes no value (only PRAGMA %s or PRAGMA %s(<table>))", tokens[1].value, tokens[1].value, tokens[1].value)
+	}
+	for _, tok := range rest[1 : len(rest)-1] {
+		switch tok.kind {
+		case tkIdent, tkString, tkDot, tkComma:
+		default:
+			return fmt.Errorf("PRAGMA %s arguments must be table names", tokens[1].value)
+		}
+	}
+	return nil
 }
 
 // hepProtoTableName is the only table name allowed on POST /exec (PCAP import).
