@@ -25,6 +25,16 @@ func TestRedactCredentials(t *testing.T) {
 		{in: "connect failed: PASSWORD = hunter2hunter2, retrying", secret: "hunter2hunter2", keep: ", retrying"},
 		{in: "CREATE SECRET s (TYPE s3, KEY_ID 'AKIA', SECRET='abcdefSECRETKEY') failed", secret: "abcdefSECRETKEY", keep: "KEY_ID 'AKIA'"},
 		{in: "mysql://root:toor1234@127.0.0.1:3306/x unreachable", secret: "toor1234", keep: "@127.0.0.1:3306/x unreachable"},
+		// A name that only ends in one of the words, as the S3 settings do.
+		{in: "SET s3_secret_access_key='abcdefSECRETKEY' failed", secret: "abcdefSECRETKEY", keep: "s3_secret_access_key=[redacted] failed"},
+		{in: "request failed: aws_secret_access_key=abcdefSECRETKEY region=eu-central-1", secret: "abcdefSECRETKEY", keep: "region=eu-central-1"},
+		{in: "request failed: AWS_SESSION_TOKEN=FwoGZXIvYXdzEJr region=eu", secret: "FwoGZXIvYXdzEJr", keep: "region=eu"},
+		{in: "azure: AccountKey missing in connection_string='DefaultEndpointsProtocol=https;AccountName=a;AccountKey=Zm9vYmFy'", secret: "Zm9vYmFy", keep: "azure: AccountKey missing"},
+		// CREATE SECRET quotes its options without an equals sign.
+		{in: "CREATE SECRET s (TYPE s3, KEY_ID 'AKIA', SECRET 'abcdefSECRETKEY', REGION 'eu') failed", secret: "abcdefSECRETKEY", keep: "KEY_ID 'AKIA', SECRET [redacted], REGION 'eu') failed"},
+		{in: "CREATE SECRET p (TYPE postgres, HOST 'db', PASSWORD 'hunter2hunter2') failed", secret: "hunter2hunter2", keep: "HOST 'db', PASSWORD [redacted]) failed"},
+		{in: "CREATE SECRET a (TYPE azure, CONNECTION_STRING 'AccountName=a;AccountKey=Zm9vYmFy') failed", secret: "Zm9vYmFy", keep: "TYPE azure, CONNECTION_STRING [redacted]) failed"},
+		{in: "CREATE SECRET h (TYPE http, BEARER_TOKEN 'tok-123456789') failed", secret: "tok-123456789", keep: "BEARER_TOKEN [redacted]) failed"},
 	}
 	for _, c := range cases {
 		got := RedactCredentials(c.in)
@@ -46,6 +56,10 @@ func TestRedactCredentialsLeavesOtherTextAlone(t *testing.T) {
 		`Conversion Error: Could not convert string 'sip:alice@example.com' to INT32`,
 		`HTTP Error: Unable to connect to server (https://s3.example.com/bucket/key)`,
 		`Catalog Error: Table with name password_resets does not exist!`,
+		`Binder Error: Referenced column "secret" not found in FROM clause!`,
+		`Parser Error: syntax error at or near "token"`,
+		`Conversion Error: Could not convert string 'token' to INT32`,
+		`Binder Error: column "password_hash" must appear in the GROUP BY clause`,
 		``,
 	} {
 		if got := RedactCredentials(text); got != text {

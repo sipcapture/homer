@@ -5,11 +5,19 @@ package ducklake
 
 import "regexp"
 
+// secretValue is a quoted text or a run of characters up to the next
+// separator.
+const secretValue = `'(?:[^'\\]|\\.|'')*'|[^\s;,)"']+`
+
 var (
 	// scheme://user:password@host and scheme://user@host.
 	urlCredentials = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.\-]*://)[^\s/@"'<>]+@`)
-	// password=value and password='va lue' in a libpq connection string.
-	keywordPassword = regexp.MustCompile(`(?i)\b(password|passwd|pwd|secret|secret_access_key|session_token|account_key|sas_token)(\s*=\s*)('(?:[^'\\]|\\.|'')*'|[^\s;,)"']+)`)
+	// password=value and password='va lue' in a libpq connection string, and
+	// the same for a setting or an option whose name holds one of the words:
+	// s3_secret_access_key = '...', aws_session_token=..., AZURE_ACCOUNT_KEY=...
+	keywordPassword = regexp.MustCompile(`(?i)\b([a-z0-9_]*(?:password|passwd|pwd|secret|session_token|sas_token|bearer_token|account_key|access_key|connection_string)[a-z0-9_]*)(\s*=\s*)(` + secretValue + `)`)
+	// The CREATE SECRET form, which has no equals sign: SECRET 'value'.
+	secretOption = regexp.MustCompile(`(?i)\b(secret|password|session_token|sas_token|bearer_token|token|account_key|connection_string|client_secret)(\s+)('(?:[^'\\]|\\.|'')*')`)
 )
 
 // RedactCredentials removes credentials from text that may quote a connection
@@ -19,7 +27,8 @@ var (
 // The node returns query errors to the caller and logs them.
 func RedactCredentials(text string) string {
 	text = urlCredentials.ReplaceAllString(text, "${1}[redacted]@")
-	return keywordPassword.ReplaceAllString(text, "${1}${2}[redacted]")
+	text = keywordPassword.ReplaceAllString(text, "${1}${2}[redacted]")
+	return secretOption.ReplaceAllString(text, "${1}${2}[redacted]")
 }
 
 // RedactError returns err with RedactCredentials applied to its text. The
