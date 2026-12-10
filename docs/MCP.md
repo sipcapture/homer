@@ -444,6 +444,8 @@ Returns LLM runtime status; with `check=true` (default) it also pings the provid
 }
 ```
 
+The ping, `base_url` and `detail` are for administrators. For other users the provider is not contacted, `checked` and `reachable` are `false`, and those two fields are left out.
+
 See [MCP_UI_GUIDE.md](MCP_UI_GUIDE.md) for the UI-side details.
 
 ## 10. Example queries
