@@ -42,7 +42,7 @@ type tcpServer struct {
 	eng         gnet.Engine
 	multicore   bool
 	serverAddr  string
-	recvMetrics ingestReceiveMetrics
+	recvMetrics *ingestReceiveMetrics
 	// Per-connection batch buffer for efficient packet batching
 	batchBuffers sync.Pool
 }
@@ -145,7 +145,7 @@ func (ts *tcpServer) OnTraffic(c gnet.Conn) gnet.Action {
 		// Add to batch
 		packets = append(packets, buf)
 		atomic.AddUint64(&ts.hepInput.stats.PktCount, 1)
-		ts.recvMetrics.record(int(pktSize))
+		ts.recvMetrics.recordFrom(c.Fd(), int(pktSize))
 	}
 
 	// Send packets to input channel efficiently

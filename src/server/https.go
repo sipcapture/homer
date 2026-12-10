@@ -48,8 +48,8 @@ type HTTPSServer struct {
 	server      *fasthttp.Server
 	tlsConfig   *tls.Config
 	stopped     uint32
-	recvHTTPS ingestReceiveMetrics
-	recvWSS   ingestReceiveMetrics
+	recvHTTPS *ingestReceiveMetrics
+	recvWSS   *ingestReceiveMetrics
 }
 
 // NewHTTPSServer creates a new HTTPS server for HEP packet reception
@@ -375,7 +375,7 @@ func (hs *HTTPSServer) handleHEPPacket(ctx *fasthttp.RequestCtx) {
 	} else {
 		logger.Debug("HTTPS: received protobuf packet", "size", len(body))
 	}
-	handleIngestPOST(hs.hepInput, ctx, "https", &hs.recvHTTPS)
+	handleIngestPOST(hs.hepInput, ctx, "https", hs.recvHTTPS)
 }
 
 // handleHEPBinary handles HEP packets in binary format
@@ -384,7 +384,7 @@ func (hs *HTTPSServer) handleHEPBinary(ctx *fasthttp.RequestCtx) {
 		ctx.Error("Service Unavailable", fasthttp.StatusServiceUnavailable)
 		return
 	}
-	handleIngestPOST(hs.hepInput, ctx, "https", &hs.recvHTTPS)
+	handleIngestPOST(hs.hepInput, ctx, "https", hs.recvHTTPS)
 }
 
 // handleHEPProtobuf handles HEP packets in protobuf format
@@ -393,7 +393,7 @@ func (hs *HTTPSServer) handleHEPProtobuf(ctx *fasthttp.RequestCtx) {
 		ctx.Error("Service Unavailable", fasthttp.StatusServiceUnavailable)
 		return
 	}
-	handleIngestPOST(hs.hepInput, ctx, "https", &hs.recvHTTPS)
+	handleIngestPOST(hs.hepInput, ctx, "https", hs.recvHTTPS)
 }
 
 // handleWebSocket handles WebSocket connections for HEP packet reception
@@ -452,7 +452,7 @@ func (hs *HTTPSServer) handleWebSocket(ctx *fasthttp.RequestCtx) {
 				}
 
 				packet := copyPacketToPool(hs.hepInput, message)
-				if !enqueueHTTPPacket(hs.hepInput, "wss", packet, &hs.recvWSS) {
+				if !enqueueHTTPPacket(hs.hepInput, "wss", packet, hs.recvWSS) {
 					break
 				}
 			}

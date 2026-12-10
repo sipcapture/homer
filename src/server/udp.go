@@ -37,7 +37,7 @@ type udpServer struct {
 	hepInput    *HEPInput
 	eng         gnet.Engine
 	serverAddr  string
-	recvMetrics ingestReceiveMetrics
+	recvMetrics *ingestReceiveMetrics
 }
 
 // OnBoot is called when the engine is ready
@@ -95,7 +95,7 @@ func (us *udpServer) OnTraffic(c gnet.Conn) gnet.Action {
 	select {
 	case us.hepInput.inputCh <- pkt:
 		atomic.AddUint64(&us.hepInput.stats.PktCount, 1)
-		us.recvMetrics.record(int(pktSize))
+		us.recvMetrics.recordFrom(c.Fd(), int(pktSize))
 	default:
 		if atomic.LoadUint32(&us.hepInput.stopped) == 1 {
 			us.hepInput.putPacketBuf(buf)
@@ -104,7 +104,7 @@ func (us *udpServer) OnTraffic(c gnet.Conn) gnet.Action {
 		}
 		us.hepInput.inputCh <- pkt
 		atomic.AddUint64(&us.hepInput.stats.PktCount, 1)
-		us.recvMetrics.record(int(pktSize))
+		us.recvMetrics.recordFrom(c.Fd(), int(pktSize))
 	}
 
 	return gnet.None
@@ -142,7 +142,7 @@ func (us *udpServer) React(packet []byte, c gnet.Conn) (out []byte, action gnet.
 	select {
 	case us.hepInput.inputCh <- pkt:
 		atomic.AddUint64(&us.hepInput.stats.PktCount, 1)
-		us.recvMetrics.record(int(pktSize))
+		us.recvMetrics.recordFrom(c.Fd(), int(pktSize))
 	default:
 		if atomic.LoadUint32(&us.hepInput.stopped) == 1 {
 			us.hepInput.putPacketBuf(buf)
@@ -151,7 +151,7 @@ func (us *udpServer) React(packet []byte, c gnet.Conn) (out []byte, action gnet.
 		}
 		us.hepInput.inputCh <- pkt
 		atomic.AddUint64(&us.hepInput.stats.PktCount, 1)
-		us.recvMetrics.record(int(pktSize))
+		us.recvMetrics.recordFrom(c.Fd(), int(pktSize))
 	}
 
 	return nil, gnet.None

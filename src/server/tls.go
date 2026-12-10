@@ -47,7 +47,7 @@ type tlsServer struct {
 	multicore   bool
 	serverAddr  string
 	tlsConfig   *gtls.Config
-	recvMetrics ingestReceiveMetrics
+	recvMetrics *ingestReceiveMetrics
 	// Per-connection batch buffer for efficient packet batching
 	batchBuffers sync.Pool
 	// TLS connections map: gnet.Conn -> gtls.Conn
@@ -214,7 +214,7 @@ func (ts *tlsServer) OnTraffic(c gnet.Conn) gnet.Action {
 
 			packets = append(packets, pktBuf)
 			atomic.AddUint64(&ts.hepInput.stats.PktCount, 1)
-			ts.recvMetrics.record(int(pktSize))
+			ts.recvMetrics.recordFrom(c.Fd(), int(pktSize))
 			processed += int(pktSize)
 
 			// Send batch when full
