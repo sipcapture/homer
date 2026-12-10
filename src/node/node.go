@@ -29,6 +29,7 @@ import (
 	airport "github.com/hugr-lab/airport-go"
 	"github.com/sipcapture/homer-core/src/config"
 	"github.com/sipcapture/homer-core/src/coordinator/sqlvalidator"
+	"github.com/sipcapture/homer-core/src/fsqlauth"
 	"github.com/sipcapture/homer-core/src/internal/maintenancelock"
 	"github.com/sipcapture/homer-core/src/storage/ducklake"
 	"github.com/sipcapture/homer-core/src/stream/hepstream"
@@ -127,7 +128,7 @@ func New(cfg *config.NodeConfig) (*Node, error) {
 	// Add authentication if configured
 	if cfg.FlightServer.AuthToken != "" {
 		airportConfig.Auth = airport.BearerAuth(func(token string) (string, error) {
-			if token == cfg.FlightServer.AuthToken {
+			if fsqlauth.TokenEqual(cfg.FlightServer.AuthToken, token) {
 				return "homer-user", nil
 			}
 			return "", airport.ErrUnauthorized
