@@ -157,6 +157,9 @@ type SiprecConfig struct {
 	RequireSiprec bool     `json:"require_siprec" mapstructure:"require_siprec" default:"true"`
 	UserAgent     string   `json:"user_agent" mapstructure:"user_agent" default:"homer-siprec-srs"`
 	NodeID        string   `json:"node_id" mapstructure:"node_id" default:"homer"`
+	// MaxSessions bounds the recording sessions kept between INVITE and BYE.
+	// A new INVITE over the limit is answered with 503.
+	MaxSessions int `json:"max_sessions" mapstructure:"max_sessions" default:"10000"`
 }
 
 // VqrtcpConfig configures the VQ-RTCPXR SIP QoS report receiver.
@@ -2068,6 +2071,9 @@ func applyDefaults(cfg *Config) {
 	}
 	if len(cfg.Ingest.Siprec.Transports) == 0 {
 		cfg.Ingest.Siprec.Transports = []string{"udp", "tcp"}
+	}
+	if cfg.Ingest.Siprec.MaxSessions <= 0 {
+		cfg.Ingest.Siprec.MaxSessions = 10000
 	}
 	if cfg.Ingest.Siprec.UserAgent == "" {
 		cfg.Ingest.Siprec.UserAgent = "homer-siprec-srs"

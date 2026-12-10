@@ -29,12 +29,32 @@ type dialogState struct {
 	answers []sdpx.AnswerMedia
 }
 
+// sessionState is what the receiver keeps for a recording session between
+// its INVITE and its BYE. Apart from lastSeen, which is guarded by Server.mu,
+// it is never changed after it is stored: a re-INVITE stores a new value, so
+// handlers can read the one they hold without the lock.
 type sessionState struct {
-	fromTag      string
-	metadata     *metadata.Recording
-	metadataXML  []byte
-	recordingID  string
+	fromTag     string
+	metadata    *metadata.Recording
+	metadataXML []byte
+	recordingID string
+	lastSeen    time.Time
 }
+
+const (
+	// DefaultMaxSessions is ingest.siprec.max_sessions when it is not set.
+	DefaultMaxSessions = 10000
+	// sessionIdleTimeout is how long a session without any request is kept
+	// once the table is full. A session ends with BYE, which a lost peer or a
+	// sender of stray INVITEs never sends.
+	sessionIdleTimeout = 24 * time.Hour
+	// sessionSweepInterval spaces the searches for idle sessions, so a full
+	// table does not cost a scan for every INVITE.
+	sessionSweepInterval = time.Minute
+	// maxInviteBody is the largest INVITE body that is parsed and whose
+	// metadata is kept. Recording metadata is a few kilobytes.
+	maxInviteBody = 256 << 10
+)
 
 // Server is a signaling-only SIPREC SRS.
 type Server struct {
@@ -45,9 +65,10 @@ type Server struct {
 	ua  *sipgo.UserAgent
 	srv *sipgo.Server
 
-	mu       sync.Mutex
-	dialogs  map[string]*dialogState
-	sessions map[string]*sessionState
+	mu        sync.Mutex
+	dialogs   map[string]*dialogState
+	sessions  map[string]*sessionState
+	lastSweep time.Time
 }
 
 // NewServer creates the SIPREC signaling server.
@@ -143,9 +164,103 @@ func (s *Server) Close() error {
 	return nil
 }
 
+// requestCallID returns the Call-ID of req, or "" when the request has none.
+func requestCallID(req *sip.Request) string {
+	if h := req.CallID(); h != nil {
+		return h.Value()
+	}
+	return ""
+}
+
+func (s *Server) maxSessions() int {
+	if s.cfg != nil && s.cfg.MaxSessions > 0 {
+		return s.cfg.MaxSessions
+	}
+	return DefaultMaxSessions
+}
+
+// hasRoom reports whether another session may be stored. When the table is
+// full it first drops the sessions that have been idle for sessionIdleTimeout.
+// Called with s.mu held.
+func (s *Server) hasRoom(now time.Time) bool {
+	max := s.maxSessions()
+	if len(s.sessions) < max {
+		return true
+	}
+	if now.Sub(s.lastSweep) < sessionSweepInterval {
+		return false
+	}
+	s.lastSweep = now
+	for callID, sess := range s.sessions {
+		if now.Sub(sess.lastSeen) >= sessionIdleTimeout {
+			delete(s.sessions, callID)
+			delete(s.dialogs, callID)
+		}
+	}
+	return len(s.sessions) < max
+}
+
+// touch returns the session of callID and marks it as in use.
+func (s *Server) touch(callID string) *sessionState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess := s.sessions[callID]
+	if sess != nil {
+		sess.lastSeen = time.Now()
+	}
+	return sess
+}
+
+// admit stores the session an INVITE opens or updates and returns it. A
+// non-zero status is the SIP answer for an INVITE that is not admitted.
+//
+// The receiver answers anyone who can send it SIP, and it used to keep a
+// session, with a copy of the metadata, for every Call-ID until a BYE came.
+// Stray or hostile INVITEs therefore grew the process without bound.
+func (s *Server) admit(callID, fromTag string, siprec bool, rec *metadata.Recording, metadataXML []byte, now time.Time) (*sessionState, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev := s.sessions[callID]
+	if prev == nil {
+		if s.cfg.RequireSiprec && !siprec {
+			return nil, 488
+		}
+		if !s.hasRoom(now) {
+			return nil, 503
+		}
+		prev = &sessionState{fromTag: fromTag}
+	}
+	sess := &sessionState{
+		fromTag:     prev.fromTag,
+		metadata:    prev.metadata,
+		metadataXML: prev.metadataXML,
+		recordingID: prev.recordingID,
+		lastSeen:    now,
+	}
+	if rec != nil {
+		sess.metadata = rec
+		sess.metadataXML = append([]byte(nil), metadataXML...)
+		if len(rec.Sessions) > 0 {
+			sess.recordingID = rec.Sessions[0].ID
+		}
+	}
+	s.sessions[callID] = sess
+	return sess, 0
+}
+
 func (s *Server) onInvite(req *sip.Request, tx sip.ServerTransaction) {
-	callID := req.CallID().Value()
+	callID := requestCallID(req)
 	log := s.log.With("call_id", callID, "source", req.Source())
+	if callID == "" || req.From() == nil {
+		log.Warn("rejecting INVITE: no Call-ID or From")
+		s.respondError(req, tx, 400, "Bad Request")
+		return
+	}
+	if len(req.Body()) > maxInviteBody {
+		log.Warn("rejecting INVITE: body too large", "bytes", len(req.Body()))
+		s.respondError(req, tx, 413, "Request Entity Too Large")
+		return
+	}
 
 	contentType := ""
 	if ct := req.ContentType(); ct != nil {
@@ -172,33 +287,24 @@ func (s *Server) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 			return
 		}
 	}
-	s.mu.Lock()
-	sess := s.sessions[callID]
-	exists := sess != nil
-	if !exists {
-		if s.cfg.RequireSiprec && rec == nil && !hasSiprecRequire(req) {
-			s.mu.Unlock()
-			log.Warn("rejecting INVITE: not SIPREC")
-			s.respondError(req, tx, 488, "Not Acceptable Here")
-			return
-		}
-		fromTag, _ := req.From().Params.Get("tag")
-		sess = &sessionState{fromTag: fromTag}
-		s.sessions[callID] = sess
-		s.dialogs[callID] = &dialogState{}
+	fromTag, _ := req.From().Params.Get("tag")
+	sess, status := s.admit(callID, fromTag, rec != nil || hasSiprecRequire(req), rec, body.MetadataXML, time.Now())
+	switch status {
+	case 0:
+	case 503:
+		log.Warn("rejecting INVITE: session table is full", "max_sessions", s.maxSessions())
+		res := sip.NewResponseFromRequest(req, 503, "Service Unavailable", nil)
+		res.AppendHeader(sip.NewHeader("Retry-After", "60"))
+		_ = tx.Respond(res)
+		return
+	default:
+		log.Warn("rejecting INVITE: not SIPREC")
+		s.respondError(req, tx, status, "Not Acceptable Here")
+		return
 	}
-	if rec != nil {
-		sess.metadata = rec
-		sess.metadataXML = append([]byte(nil), body.MetadataXML...)
-		if len(rec.Sessions) > 0 {
-			sess.recordingID = rec.Sessions[0].ID
-		}
-	}
-	dlg := s.dialogs[callID]
-	s.mu.Unlock()
 
-	answers := negotiateSignalingOnly(offer)
-	dlg.answers = answers
+	dlg := &dialogState{answers: negotiateSignalingOnly(offer)}
+	answers := dlg.answers
 	answerSDP := sdpx.BuildAnswer(offer, s.cfg.AdvertiseIP, answers, time.Now().Unix())
 	res := sip.NewResponseFromRequest(req, 200, "OK", []byte(answerSDP))
 	res.AppendHeader(s.contactHeader(req.Transport()))
@@ -215,7 +321,10 @@ func (s *Server) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 		}
 	}
 	s.mu.Lock()
-	s.dialogs[callID] = dlg
+	// A BYE may have ended the session while the answer was being sent.
+	if _, open := s.sessions[callID]; open {
+		s.dialogs[callID] = dlg
+	}
 	s.mu.Unlock()
 
 	s.persistRequest(req, "INVITE", sess, rec)
@@ -223,18 +332,13 @@ func (s *Server) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 }
 
 func (s *Server) onAck(req *sip.Request, tx sip.ServerTransaction) {
-	callID := req.CallID().Value()
-	s.mu.Lock()
-	sess := s.sessions[callID]
-	s.mu.Unlock()
+	sess := s.touch(requestCallID(req))
 	s.persistRequest(req, "ACK", sess, nil)
 }
 
 func (s *Server) onBye(req *sip.Request, tx sip.ServerTransaction) {
-	callID := req.CallID().Value()
-	s.mu.Lock()
-	sess := s.sessions[callID]
-	s.mu.Unlock()
+	callID := requestCallID(req)
+	sess := s.touch(callID)
 	s.persistRequest(req, "BYE", sess, nil)
 	res := sip.NewResponseFromRequest(req, 200, "OK", nil)
 	_ = tx.Respond(res)
@@ -246,10 +350,7 @@ func (s *Server) onBye(req *sip.Request, tx sip.ServerTransaction) {
 }
 
 func (s *Server) onCancel(req *sip.Request, tx sip.ServerTransaction) {
-	callID := req.CallID().Value()
-	s.mu.Lock()
-	sess := s.sessions[callID]
-	s.mu.Unlock()
+	sess := s.touch(requestCallID(req))
 	s.persistRequest(req, "CANCEL", sess, nil)
 	res := sip.NewResponseFromRequest(req, 200, "OK", nil)
 	_ = tx.Respond(res)
