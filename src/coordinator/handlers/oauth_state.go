@@ -18,8 +18,9 @@ type oauthStateEntry struct {
 
 // OAuthStateStore maps OAuth2 "state" query values to pending login metadata (in-memory).
 type OAuthStateStore struct {
-	mu sync.Mutex
-	m  map[string]oauthStateEntry
+	mu      sync.Mutex
+	m       map[string]oauthStateEntry
+	sweeper storeSweeper
 }
 
 func NewOAuthStateStore() *OAuthStateStore {
@@ -32,10 +33,18 @@ func (s *OAuthStateStore) Put(state, providerName, pkceVerifier string, ttl time
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// The redirect endpoint is public, so this is the one store a client can
+	// fill without logging in.
+	now := time.Now()
+	expires := func(e oauthStateEntry) time.Time { return e.ExpiresAt }
+	if s.sweeper.due(now, len(s.m)) {
+		sweepExpired(s.m, now, expires)
+		makeRoom(s.m, expires)
+	}
 	s.m[state] = oauthStateEntry{
 		ProviderName: providerName,
 		PKCEVerifier: pkceVerifier,
-		ExpiresAt:    time.Now().Add(ttl),
+		ExpiresAt:    now.Add(ttl),
 	}
 }
 
