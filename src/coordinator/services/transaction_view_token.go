@@ -53,7 +53,9 @@ func (s *TransactionViewTokenService) cleanupExpired(ctx context.Context) {
 	if s == nil || s.db == nil {
 		return
 	}
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM transaction_view_tokens WHERE expires_at < now()`)
+	// expires_at holds a UTC wall clock. The database's now() would read it in
+	// the timezone of this host, so compare with the same clock that wrote it.
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM transaction_view_tokens WHERE expires_at < ?`, time.Now().UTC())
 }
 
 func validateViewTokenID(id string) error {
@@ -137,9 +139,9 @@ func (s *TransactionViewTokenService) ConsumePayload(ctx context.Context, id str
 	err := queryRow(ctx,
 		`UPDATE transaction_view_tokens
 		 SET open_count = open_count + 1
-		 WHERE id = $1 AND expires_at > now() AND open_count < max_opens
+		 WHERE id = $1 AND expires_at > $2 AND open_count < max_opens
 		 RETURNING payload`,
-		id,
+		id, time.Now().UTC(),
 	).Scan(&raw)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("view link not found, expired, or maximum opens reached")
