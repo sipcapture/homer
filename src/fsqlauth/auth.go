@@ -30,14 +30,15 @@ const (
 // ServerOptions returns gRPC interceptors that require expectedToken on every
 // RPC except Flight Handshake. An empty token disables auth.
 func ServerOptions(expectedToken string) []grpc.ServerOption {
+	opts := RecoverOptions()
 	expectedToken = strings.TrimSpace(expectedToken)
 	if expectedToken == "" {
-		return nil
+		return opts
 	}
-	return []grpc.ServerOption{
+	return append(opts,
 		grpc.ChainUnaryInterceptor(unaryInterceptor(expectedToken)),
 		grpc.ChainStreamInterceptor(streamInterceptor(expectedToken)),
-	}
+	)
 }
 
 func unaryInterceptor(expected string) grpc.UnaryServerInterceptor {
