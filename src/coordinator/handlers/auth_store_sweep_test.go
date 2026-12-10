@@ -15,11 +15,11 @@ import (
 func TestOAuthStateStoreDropsAbandonedStates(t *testing.T) {
 	store := NewOAuthStateStore()
 	for i := 0; i < 100; i++ {
-		store.Put(fmt.Sprintf("abandoned-%d", i), "idp", "", -time.Second)
+		store.Put(fmt.Sprintf("abandoned-%d", i), oauthStateEntry{ProviderName: "idp"}, -time.Second)
 	}
 	// The next write after the sweep interval clears them.
 	store.sweeper.last = time.Now().Add(-2 * storeSweepInterval)
-	store.Put("live", "idp", "verifier", time.Minute)
+	store.Put("live", oauthStateEntry{ProviderName: "idp", PKCEVerifier: "verifier"}, time.Minute)
 
 	if got := len(store.m); got != 1 {
 		t.Fatalf("entries after sweep: got %d want 1", got)
@@ -35,7 +35,7 @@ func TestOAuthStateStoreIsCapped(t *testing.T) {
 	const extra = 50
 	for i := 0; i < maxPendingEntries+extra; i++ {
 		// Later states expire later, so the first ones are the eviction order.
-		store.Put(fmt.Sprintf("state-%d", i), "idp", "", time.Hour+time.Duration(i)*time.Millisecond)
+		store.Put(fmt.Sprintf("state-%d", i), oauthStateEntry{ProviderName: "idp"}, time.Hour+time.Duration(i)*time.Millisecond)
 	}
 	if got := len(store.m); got > maxPendingEntries {
 		t.Fatalf("store grew to %d entries, cap is %d", got, maxPendingEntries)
@@ -50,13 +50,13 @@ func TestOAuthStateStoreIsCapped(t *testing.T) {
 
 func TestOneTimeAndLinkStoresDropExpiredEntries(t *testing.T) {
 	oneTime := NewOneTimeTokenStore()
-	oneTime.Put("stale", "alice", false, -time.Second)
+	oneTime.Put("stale", sharedLogin{Username: "alice"}, -time.Second)
 	oneTime.sweeper.last = time.Now().Add(-2 * storeSweepInterval)
-	oneTime.Put("fresh", "bob", true, time.Minute)
+	oneTime.Put("fresh", sharedLogin{Username: "bob", Admin: true}, time.Minute)
 	if got := len(oneTime.entries); got != 1 {
 		t.Fatalf("one-time entries: got %d want 1", got)
 	}
-	if username, admin, ok := oneTime.Consume("fresh"); !ok || username != "bob" || !admin {
+	if login, ok := oneTime.Consume("fresh"); !ok || login.Username != "bob" || !login.Admin {
 		t.Fatal("fresh one-time token lost")
 	}
 

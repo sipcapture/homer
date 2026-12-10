@@ -1019,6 +1019,13 @@ type JWTConfig struct {
 	// to the public UI URL when a reverse proxy rewrites Host. X-Forwarded-Host is
 	// never trusted for this check because clients can set it.
 	CookieTrustedOrigins []string `json:"cookie_trusted_origins,omitempty" mapstructure:"cookie_trusted_origins"`
+	// OAuthBrowserBinding ties an OAuth login to the browser that started it
+	// (default true): /auth/oauth2/{provider}/redirect sets a short-lived
+	// HttpOnly cookie, and the callback, the one-time token exchange and the
+	// account-link step require it. Set false only when the redirect and the
+	// IdP redirect_url are served under different hostnames, where the browser
+	// cannot carry one cookie through the login.
+	OAuthBrowserBinding *bool `json:"oauth_browser_binding,omitempty" mapstructure:"oauth_browser_binding"`
 }
 
 const (

@@ -254,11 +254,16 @@ func (h *AuthHandler) V4OAuth2TokenExchange(c echo.Context) error {
 		return writeError(c, http.StatusBadRequest, "Bad Request", "Token is required")
 	}
 
-	username, isAdmin, ok := h.consumeOneTimeToken(c, req.Token)
+	// The token is spent either way. One presented by a browser other than the
+	// one that signed in at the IdP was handed over, so it must not stay valid.
+	login, ok := h.consumeOneTimeToken(c, req.Token)
 	if !ok {
 		return writeError(c, http.StatusUnauthorized, "Unauthorized", "Invalid or expired token")
 	}
-	return h.writeOAuthLogin(c, username, isAdmin)
+	if !h.oauthFlowMatches(c, login.Binding) {
+		return writeError(c, http.StatusUnauthorized, "Unauthorized", oauthOtherBrowserMessage)
+	}
+	return h.writeOAuthLogin(c, login.Username, login.Admin)
 }
 
 func (h *AuthHandler) writeOAuthLogin(c echo.Context, username string, isAdmin bool) error {

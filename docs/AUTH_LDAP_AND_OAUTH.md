@@ -339,15 +339,38 @@ Configure a fixed **`callback_url`** (e.g. `https://homer.example.org/`) in prod
 |--------|------|------|
 | `GET` | `/api/v4/auth/providers` | Lists `internal`, `ldap`, and **at most one** object in `oauth2`. |
 | `POST` | `/api/v4/auth/sessions` | Username/password (`type`: `internal` or `ldap`). |
-| `GET` | `/api/v4/auth/oauth2/{provider}/redirect` | Builds authorize URL (state + optional PKCE), redirects browser to IdP. |
-| `GET` | `/api/v4/auth/oauth2/{provider}/callback` | Validates `state`, exchanges **`code`**, loads profile, provisions user, issues **one-time** token, redirects to `callback_url`. |
-| `POST` | `/api/v4/auth/oauth2/token` | Body `{"token":"<one-time>"}` → JWT. |
+| `GET` | `/api/v4/auth/oauth2/{provider}/redirect` | Builds authorize URL (state + optional PKCE), sets the `homer_oauth_flow` cookie, redirects browser to IdP. |
+| `GET` | `/api/v4/auth/oauth2/{provider}/callback` | Validates `state` and the flow cookie, exchanges **`code`**, loads profile, provisions user, issues **one-time** token, redirects to `callback_url`. |
+| `POST` | `/api/v4/auth/oauth2/token` | Body `{"token":"<one-time>"}` → JWT. Requires the flow cookie. |
+| `POST` | `/api/v4/auth/oauth2/link` | Body `{"token":"<link>","password":"…"}` or `{"token":"<link>","create":true}` → JWT. Requires the flow cookie. |
 
 ### One-time tokens and OAuth state
 
 - **OAuth `state`** and optional **PKCE verifiers** are stored **in-process** (short TTL). Multiple coordinator replicas behind a load balancer require a shared store for reliable logins (same limitation as one-time session tokens).
 - The callback stores a **short-lived** one-time token and redirects the browser with `?token=...`.
 - The UI exchanges it once via **`POST /api/v4/auth/oauth2/token`**.
+- In-process states, one-time tokens and link tokens that are never used are dropped when they expire. Each store holds at most 10 000 pending entries.
+
+### Browser binding
+
+A login must finish in the browser that started it. `GET .../redirect` sets a random value in the cookie **`homer_oauth_flow`** (`HttpOnly`, `SameSite=Lax`, `Path=/api/v4/auth/oauth2`, 15 minutes; `Secure` follows the session cookie rule). The coordinator stores its SHA-256 with the `state`, and then with the one-time token or link token issued by the callback. The callback, `POST .../token` and `POST .../link` refuse a request whose cookie does not match:
+
+- callback: the browser is sent to `callback_url` with `?oauth_error=`, and the authorization code is not exchanged;
+- token and link: **401**. A one-time token presented by the wrong browser is spent.
+
+Without this, a person could start a login, authenticate at the IdP as themselves, and send the callback URL, or the `?token=` / `?oauth_link=` page URL, to someone else. That browser then completed the sender's login. With `?oauth_link=`, the Homer login page asked the recipient for the local password of the named account, and a correct password bound the sender's IdP identity to it.
+
+The redirect, the IdP `redirect_url` and the page that calls `.../token` must therefore be reached under the **same hostname** (ports may differ; cookies are not port-scoped). If your deployment starts the login on one hostname and receives the IdP callback on another, the cookie cannot follow and every login ends with "This sign-in was not started in this browser". Either serve both under one hostname, or turn the check off:
+
+```json
+"coordinator": {
+  "jwt": {
+    "oauth_browser_binding": false
+  }
+}
+```
+
+Environment form: `HOMER_COORDINATOR_JWT_OAUTH_BROWSER_BINDING=false`. With the check off, a state or token is again valid for any browser that presents it.
 
 ### User mapping and provisioning
 

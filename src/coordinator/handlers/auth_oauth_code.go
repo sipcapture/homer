@@ -25,6 +25,10 @@ import (
 	"golang.org/x/oauth2"
 )
 
+// oauthOtherBrowserMessage is shown on the login page when the flow cookie is
+// missing or belongs to another login.
+const oauthOtherBrowserMessage = "This sign-in was not started in this browser. Start it again from the Homer login page."
+
 // V4OAuth2Redirect handles GET /api/v4/auth/oauth2/{provider}/redirect
 func (h *AuthHandler) V4OAuth2Redirect(c echo.Context) error {
 	name := c.Param("provider")
@@ -53,7 +57,13 @@ func (h *AuthHandler) V4OAuth2Redirect(c echo.Context) error {
 			oauth2.SetAuthURLParam("code_challenge_method", "S256"),
 		)
 	}
-	if err := h.putOAuthState(c, state, provider.Name, pkceVerifier); err != nil {
+	// The cookie ties the rest of the login to this browser, so a callback or
+	// token URL handed to someone else is refused.
+	binding, err := h.startOAuthFlowBinding(c)
+	if err != nil {
+		return writeError(c, http.StatusInternalServerError, "Server Error", "Failed to generate OAuth2 state")
+	}
+	if err := h.putOAuthState(c, state, oauthStateEntry{ProviderName: provider.Name, PKCEVerifier: pkceVerifier, Binding: binding}); err != nil {
 		return writeError(c, http.StatusServiceUnavailable, "Service Unavailable", "Failed to store OAuth state")
 	}
 
@@ -88,6 +98,13 @@ func (h *AuthHandler) V4OAuth2Callback(c echo.Context) error {
 	if !ok || entry.ProviderName != provider.Name {
 		return writeError(c, http.StatusBadRequest, "Bad Request", "Invalid or expired OAuth2 state")
 	}
+	// Checked before the code is spent: this callback URL may have been built
+	// in another browser and sent here.
+	if !h.oauthFlowMatches(c, entry.Binding) {
+		slog.Warn("oauth2 callback refused: login was started in another browser", "provider", provider.Name)
+		return h.oauthRedirectWithError(c, provider, oauthOtherBrowserMessage)
+	}
+	h.renewOAuthFlowCookie(c)
 
 	ctx, cancel := context.WithTimeout(c.Request().Context(), 45*time.Second)
 	defer cancel()
@@ -189,7 +206,7 @@ func (h *AuthHandler) V4OAuth2Callback(c echo.Context) error {
 	})
 	var linkErr *oauthLinkRequiredError
 	if errors.As(err, &linkErr) {
-		return h.redirectOAuthLink(c, provider, linkErr)
+		return h.redirectOAuthLink(c, provider, linkErr, entry.Binding)
 	}
 	if err != nil {
 		return h.oauthRedirectWithError(c, provider, err.Error())
@@ -201,7 +218,7 @@ func (h *AuthHandler) V4OAuth2Callback(c echo.Context) error {
 
 	one := newSessionID()
 	if h.oneTimeStore != nil {
-		if err := h.putOneTimeToken(c, one, u.Username, isAdmin); err != nil {
+		if err := h.putOneTimeToken(c, one, sharedLogin{Username: u.Username, Admin: isAdmin, Binding: entry.Binding}); err != nil {
 			return writeError(c, http.StatusServiceUnavailable, "Service Unavailable", "Failed to store OAuth login")
 		}
 	}
