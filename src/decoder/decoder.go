@@ -176,9 +176,22 @@ func (h *HEP) ShouldForcePayload() bool {
 
 // Decode parses a HEP packet using this decoder's configuration
 func (d *Decoder) Decode(packet []byte) (*HEP, error) {
-	hep := acquireHEP(d)
-	err := hep.parse(packet)
-	if err != nil {
+	return d.decodeWith(packet, (*HEP).parse)
+}
+
+// decodeWith runs parse on a pooled message. The packet comes from the
+// network and the workers that call Decode have no recover of their own, so a
+// panic in the parser would end the process. It is reported as a decode error
+// instead, and the half-parsed message is kept out of the pool.
+func (d *Decoder) decodeWith(packet []byte, parse func(*HEP, []byte) error) (hep *HEP, err error) {
+	hep = acquireHEP(d)
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error(fmt.Sprintf("panic while decoding a packet of %d bytes: %v", len(packet), r))
+			hep, err = nil, fmt.Errorf("malformed packet: %v", r)
+		}
+	}()
+	if err = parse(hep, packet); err != nil {
 		ReleaseHEP(hep)
 		return nil, err
 	}
