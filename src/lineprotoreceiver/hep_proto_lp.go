@@ -117,6 +117,9 @@ func lineProtoPointToSIPRegistrationRow(p *LineProtoPoint) ([]interface{}, error
 		"node_id":       stringField(m, "node_id"),
 		"payload":       stringField(m, "payload"),
 		"data_extra":    extra,
+		// Line protocol carries the message as text. The binary SIP-I
+		// body has its own column, which stays empty here.
+		"isup_body": nil,
 	}
 	row := make([]interface{}, len(cols))
 	for i, col := range cols {
@@ -171,6 +174,9 @@ func lineProtoPointToSIPDefaultLPRow(p *LineProtoPoint) ([]interface{}, error) {
 		"cid":           stringField(m, "cid"),
 		"payload":       stringField(m, "payload"),
 		"data_extra":    extra,
+		// Line protocol carries the message as text. The binary SIP-I
+		// body has its own column, which stays empty here.
+		"isup_body": nil,
 	}
 	row := make([]interface{}, len(cols))
 	for i, col := range cols {
