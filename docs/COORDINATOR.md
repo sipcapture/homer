@@ -278,6 +278,9 @@ Authorization **code** flow (server exchanges `code`, loads userinfo, provisions
 |-----------|------|---------|-------------|
 | `secret` | string | "" | JWT signing secret (min 32 characters recommended). When empty at startup, Homer generates a random secret, persists it as `.homer_jwt_secret` beside `settings_db_path`, and always enforces JWT on protected routes. Set explicitly in config for multi-host deployments. |
 | `expire_hours` | int | 24 | Token expiration time in hours |
+| `oauth_browser_binding` | bool | true | An OAuth login must finish in the browser that started it (cookie `homer_oauth_flow`). Set `false` only when the login starts and the IdP callback arrives under different hostnames. See [AUTH_LDAP_AND_OAUTH.md](./AUTH_LDAP_AND_OAUTH.md#browser-binding) |
+
+The session cookie settings (`cookie_enable`, `cookie_name`, `cookie_same_site`, `cookie_secure`, `cookie_trusted_origins`) are described in [UI_COORDINATOR_AUTH_AND_TOKENS.md](./UI_COORDINATOR_AUTH_AND_TOKENS.md#jwt-session-tokens).
 
 ### auth
 

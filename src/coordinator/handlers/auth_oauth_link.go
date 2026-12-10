@@ -49,6 +49,12 @@ func (h *AuthHandler) V4OAuth2Link(c echo.Context) error {
 	if !ok {
 		return writeError(c, http.StatusUnauthorized, "Unauthorized", "Invalid or expired token")
 	}
+	// The password typed here binds the IdP identity in the token to the local
+	// account. Accept it only from the browser that signed in at the IdP, not
+	// from one that was sent the ?oauth_link= URL.
+	if !h.oauthFlowMatches(c, entry.Binding) {
+		return writeError(c, http.StatusUnauthorized, "Unauthorized", oauthOtherBrowserMessage)
+	}
 
 	ctx := c.Request().Context()
 	// A password, when present, links the named account. create is only the
@@ -99,7 +105,7 @@ func (h *AuthHandler) V4OAuth2Link(c echo.Context) error {
 	return h.writeOAuthLogin(c, user.Username, user.IsAdmin || entry.StaffAdmin)
 }
 
-func (h *AuthHandler) redirectOAuthLink(c echo.Context, provider *OAuthProvider, link *oauthLinkRequiredError) error {
+func (h *AuthHandler) redirectOAuthLink(c echo.Context, provider *OAuthProvider, link *oauthLinkRequiredError, binding string) error {
 	if link == nil {
 		return h.oauthRedirectWithError(c, provider, "oauth identity is not linked")
 	}
@@ -107,7 +113,9 @@ func (h *AuthHandler) redirectOAuthLink(c echo.Context, provider *OAuthProvider,
 		return h.oauthRedirectWithError(c, provider, "oauth link store unavailable")
 	}
 	token := newSessionID()
-	h.oauthLink.Put(token, link.pending(), 10*time.Minute)
+	pending := link.pending()
+	pending.Binding = binding
+	h.oauthLink.Put(token, pending, 10*time.Minute)
 	target, err := resolveOAuthClientRedirect(c, provider)
 	if err != nil {
 		return writeError(c, http.StatusBadRequest, "Bad Request", err.Error())

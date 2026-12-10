@@ -97,12 +97,12 @@ func (h *AuthHandler) revokeSession(c echo.Context, id string, expires time.Time
 	return nil
 }
 
-func (h *AuthHandler) putOAuthState(c echo.Context, state, provider, verifier string) error {
+func (h *AuthHandler) putOAuthState(c echo.Context, state string, entry oauthStateEntry) error {
 	if h.runtimeState == nil {
-		h.oauthState.Put(state, provider, verifier, 15*time.Minute)
+		h.oauthState.Put(state, entry, 15*time.Minute)
 		return nil
 	}
-	entry := oauthStateEntry{ProviderName: provider, PKCEVerifier: verifier, ExpiresAt: time.Now().Add(15 * time.Minute)}
+	entry.ExpiresAt = time.Now().Add(15 * time.Minute)
 	payload, err := json.Marshal(entry)
 	if err != nil {
 		return err
@@ -125,24 +125,28 @@ func (h *AuthHandler) takeOAuthState(c echo.Context, state string) (oauthStateEn
 	return entry, true
 }
 
+// sharedLogin is what a one-time OAuth login token stands for.
 type sharedLogin struct {
 	Username string
 	Admin    bool
+	// Binding is the SHA-256 of the flow cookie of the browser that completed
+	// the OAuth callback. Only that browser may exchange the token.
+	Binding string `json:",omitempty"`
 }
 
-func (h *AuthHandler) putOneTimeToken(c echo.Context, token, username string, admin bool) error {
+func (h *AuthHandler) putOneTimeToken(c echo.Context, token string, login sharedLogin) error {
 	if h.runtimeState == nil {
-		h.oneTimeStore.Put(token, username, admin, 10*time.Minute)
+		h.oneTimeStore.Put(token, login, 10*time.Minute)
 		return nil
 	}
-	payload, err := json.Marshal(sharedLogin{Username: username, Admin: admin})
+	payload, err := json.Marshal(login)
 	if err != nil {
 		return err
 	}
 	return h.runtimeState.Put(c.Request().Context(), "oauth-login", token, payload, time.Now().Add(10*time.Minute))
 }
 
-func (h *AuthHandler) consumeOneTimeToken(c echo.Context, token string) (string, bool, bool) {
+func (h *AuthHandler) consumeOneTimeToken(c echo.Context, token string) (sharedLogin, bool) {
 	if h.runtimeState == nil {
 		return h.oneTimeStore.Consume(token)
 	}
@@ -152,7 +156,7 @@ func (h *AuthHandler) consumeOneTimeToken(c echo.Context, token string) (string,
 	}
 	var login sharedLogin
 	if err != nil || !found || json.Unmarshal(payload, &login) != nil {
-		return "", false, false
+		return sharedLogin{}, false
 	}
-	return login.Username, login.Admin, true
+	return login, true
 }

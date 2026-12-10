@@ -38,14 +38,16 @@ type AuthHandler struct {
 	cookieSecure   *bool
 	// trustedOrigins holds normalized coordinator.jwt.cookie_trusted_origins.
 	trustedOrigins map[string]struct{}
-	userService    *services.UserService
-	ldapAuth       ldapDirectory
-	sessionStore   *SessionStore
-	oneTimeStore   *OneTimeTokenStore
-	oauthLink      *OAuthLinkStore
-	avatarStore    *AvatarStore
-	providers      []OAuthProvider
-	oauthState     *OAuthStateStore
+	// oauthBrowserBinding is coordinator.jwt.oauth_browser_binding (default true).
+	oauthBrowserBinding bool
+	userService         *services.UserService
+	ldapAuth            ldapDirectory
+	sessionStore        *SessionStore
+	oneTimeStore        *OneTimeTokenStore
+	oauthLink           *OAuthLinkStore
+	avatarStore         *AvatarStore
+	providers           []OAuthProvider
+	oauthState          *OAuthStateStore
 
 	authTokenSvc *services.AuthTokenService
 	apiSettings  config.APISettingsConfig
@@ -117,8 +119,13 @@ func NewAuthHandlerWithUserService(
 			slog.Warn("ignoring invalid coordinator.jwt.cookie_trusted_origins entry", "origin", o, "error", err)
 		}
 	}
+	oauthBrowserBinding := true
+	if jwtCookie.OAuthBrowserBinding != nil {
+		oauthBrowserBinding = *jwtCookie.OAuthBrowserBinding
+	}
 	return &AuthHandler{
 		trustedOrigins:       trustedOrigins,
+		oauthBrowserBinding:  oauthBrowserBinding,
 		jwtSecret:            secret,
 		expireHours:          expireHours,
 		cookieEnable:         cookieEnable,

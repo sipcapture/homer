@@ -81,24 +81,24 @@ func TestPostgresSharedAuthentication(t *testing.T) {
 	firstDB, first, secondDB, second := sharedStateReplicas(t)
 	a, b := testSharedAuth(first), testSharedAuth(second)
 	c := echo.New().NewContext(httptest.NewRequest(http.MethodGet, "/", nil), httptest.NewRecorder())
-	if err := a.putOAuthState(c, "csrf", "provider", "pkce-verifier"); err != nil {
+	if err := a.putOAuthState(c, "csrf", oauthStateEntry{ProviderName: "provider", PKCEVerifier: "pkce-verifier", Binding: "browser"}); err != nil {
 		t.Fatal(err)
 	}
 	entry, ok := b.takeOAuthState(c, "csrf")
-	if !ok || entry.ProviderName != "provider" || entry.PKCEVerifier != "pkce-verifier" {
+	if !ok || entry.ProviderName != "provider" || entry.PKCEVerifier != "pkce-verifier" || entry.Binding != "browser" {
 		t.Fatalf("OAuth handoff lost: %+v %v", entry, ok)
 	}
 	if _, ok := a.takeOAuthState(c, "csrf"); ok {
 		t.Fatal("OAuth state replay accepted")
 	}
-	if err := a.putOneTimeToken(c, "login-token", "alice", true); err != nil {
+	if err := a.putOneTimeToken(c, "login-token", sharedLogin{Username: "alice", Admin: true, Binding: "browser"}); err != nil {
 		t.Fatal(err)
 	}
-	username, admin, ok := b.consumeOneTimeToken(c, "login-token")
-	if !ok || username != "alice" || !admin {
+	login, ok := b.consumeOneTimeToken(c, "login-token")
+	if !ok || login.Username != "alice" || !login.Admin || login.Binding != "browser" {
 		t.Fatal("OAuth login handoff lost")
 	}
-	if _, _, ok := a.consumeOneTimeToken(c, "login-token"); ok {
+	if _, ok := a.consumeOneTimeToken(c, "login-token"); ok {
 		t.Fatal("OAuth login replay accepted")
 	}
 	a.avatarStore.Put("alice", []byte("photo"), "image/png")

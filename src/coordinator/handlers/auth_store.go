@@ -111,8 +111,7 @@ func (s *SessionStore) IsRevoked(sessionID string) bool {
 }
 
 type oneTimeEntry struct {
-	username  string
-	isAdmin   bool
+	login     sharedLogin
 	expiresAt time.Time
 }
 
@@ -129,7 +128,7 @@ func NewOneTimeTokenStore() *OneTimeTokenStore {
 	}
 }
 
-func (s *OneTimeTokenStore) Put(token, username string, isAdmin bool, ttl time.Duration) {
+func (s *OneTimeTokenStore) Put(token string, login sharedLogin, ttl time.Duration) {
 	if token == "" {
 		return
 	}
@@ -142,8 +141,7 @@ func (s *OneTimeTokenStore) Put(token, username string, isAdmin bool, ttl time.D
 		makeRoom(s.entries, expires)
 	}
 	s.entries[token] = oneTimeEntry{
-		username:  username,
-		isAdmin:   isAdmin,
+		login:     login,
 		expiresAt: now.Add(ttl),
 	}
 }
@@ -160,8 +158,11 @@ type oauthLinkPending struct {
 	Display        string
 	StaffAdmin     bool
 	AllowProvision bool
-	Attempts       int
-	ExpiresAt      time.Time
+	// Binding is the SHA-256 of the flow cookie of the browser that completed
+	// the OAuth callback. Only that browser may present the link token.
+	Binding   string
+	Attempts  int
+	ExpiresAt time.Time
 }
 
 // OAuthLinkStore keeps password-proof link tokens in memory.
@@ -251,19 +252,19 @@ func (s *OAuthLinkStore) RecordFailure(token string) (remaining int, ok bool) {
 	return maxOAuthLinkAttempts - entry.Attempts, true
 }
 
-func (s *OneTimeTokenStore) Consume(token string) (string, bool, bool) {
+func (s *OneTimeTokenStore) Consume(token string) (sharedLogin, bool) {
 	if token == "" {
-		return "", false, false
+		return sharedLogin{}, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, ok := s.entries[token]
 	if !ok {
-		return "", false, false
+		return sharedLogin{}, false
 	}
 	delete(s.entries, token)
 	if time.Now().After(entry.expiresAt) {
-		return "", false, false
+		return sharedLogin{}, false
 	}
-	return entry.username, entry.isAdmin, true
+	return entry.login, true
 }
