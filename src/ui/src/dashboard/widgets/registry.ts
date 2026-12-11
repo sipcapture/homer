@@ -2,10 +2,10 @@ import { lazy } from 'react'
 import type React from 'react'
 
 const SearchPanel = lazy(() => import('./SearchPanel.jsx'))
-const SmartInputPanel = lazy(() => import('./SmartInputPanel.jsx'))
+const SmartInputPanel = lazy(() => import('./RawSqlWidgets').then((m) => ({ default: m.SmartInputGated })))
 const ResultsPanel = lazy(() => import('./ResultsPanel.jsx'))
 const ChartPanel = lazy(() => import('./ChartPanel.jsx'))
-const DataChartPanel = lazy(() => import('./DataChartPanel.jsx'))
+const DataChartPanel = lazy(() => import('./RawSqlWidgets').then((m) => ({ default: m.DataChartGated })))
 const ClockPanel = lazy(() => import('./ClockPanel.jsx'))
 const IFramePanel = lazy(() => import('./IFramePanel.jsx'))
 const GrafanaPanel = lazy(() => import('./GrafanaPanel.jsx'))
@@ -46,6 +46,8 @@ interface WidgetMeta {
   icon: string
   category: string
   hidden?: boolean
+  /** Works only by sending SQL: left out of the picker for an account that may not. */
+  rawSql?: boolean
   minW: number
   minH: number
   defaultW: number
@@ -114,6 +116,7 @@ export const widgetRegistry: Record<string, WidgetMeta> = {
     label: 'Smart Input',
     icon: 'code',
     category: 'Search',
+    rawSql: true,
     minW: 2,
     minH: 4,
     defaultW: 4,
@@ -144,6 +147,7 @@ export const widgetRegistry: Record<string, WidgetMeta> = {
     label: 'Data Chart',
     icon: 'chart-line',
     category: 'Visualize',
+    rawSql: true,
     minW: 3,
     minH: 4,
     defaultW: 6,

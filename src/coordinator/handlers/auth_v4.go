@@ -76,6 +76,9 @@ type UserProfileV4 struct {
 	Admin              bool   `json:"admin,omitempty"`
 	ExternalAuth       bool   `json:"external_auth,omitempty"`
 	ExternalProfile    string `json:"external_profile,omitempty"`
+	// RawSQL tells the UI whether this account may send SQL of its own
+	// (coordinator.raw_sql), so it can leave out what would be refused.
+	RawSQL bool `json:"raw_sql"`
 }
 
 // MePatchRequest is the body for PATCH /api/v4/me (Profile panel).
@@ -453,6 +456,7 @@ func (h *AuthHandler) buildUserProfileV4(c echo.Context, claims *JWTClaims) User
 		Admin:              claims.Admin,
 		MustChangePassword: claims.MustChangePassword,
 		Group:              "user",
+		RawSQL:             h.rawSQL.everyone || claims.Admin,
 	}
 	if claims.Admin {
 		profile.Group = "admin"

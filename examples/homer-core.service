@@ -39,6 +39,13 @@ PIDFile=/run/homer-core/homer-core.pid
 ExecStart=/usr/local/homer-core/bin/homer -config-path /usr/local/homer-core/etc/homer.json -pid-file /run/homer-core/homer-core.pid
 Restart=always
 RestartSec=3s
+# The query engine builds a result outside its own memory limit before the
+# first row leaves it, so one query can take more memory than
+# storage.ducklake.duckdb.memory_limit allows. With this limit such a query
+# ends this service, which systemd starts again, instead of the kernel
+# choosing a process of the host to end. The value is a share of the RAM of
+# the host; lower it when other services run here, or set a size (MemoryMax=24G).
+MemoryMax=90%
 NoNewPrivileges=true
 Type=simple
 

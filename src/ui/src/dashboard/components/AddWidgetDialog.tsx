@@ -8,6 +8,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { cn } from '@/lib/utils'
+import { useRawSqlAllowed } from '@/lib/rawSqlAccess'
 import {
   isWidgetCategoryEnabled,
   widgetCategories,
@@ -48,6 +49,7 @@ interface AddWidgetDialogProps {
 }
 
 export default function AddWidgetDialog({ onAdd, onClose, widgetControl }: AddWidgetDialogProps) {
+  const rawSqlAllowed = useRawSqlAllowed()
   const visibleCategories = useMemo(
     () =>
       widgetCategories.filter((cat) => isWidgetCategoryEnabled(widgetControl, cat)),
@@ -87,6 +89,7 @@ export default function AddWidgetDialog({ onAdd, onClose, widgetControl }: AddWi
             const entries: PickerEntry[] = []
             Object.entries(widgetRegistry).forEach(([type, meta]) => {
               if (meta.category !== cat || meta.hidden) return
+              if (meta.rawSql && !rawSqlAllowed) return
               entries.push({
                 key: type,
                 type,

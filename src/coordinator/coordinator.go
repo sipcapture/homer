@@ -282,6 +282,10 @@ func (c *Coordinator) setupRoutes() {
 	)
 	authHandler.SetPasswordLoginPositions(c.config.Auth.InternalPosition, c.config.LDAP.Position)
 	authHandler.SetLoginMaxFailures(c.config.Auth.LoginMaxFailures)
+	authHandler.SetRawSQLAccess(c.config.RawSQL)
+	if c.fsqlProxy != nil {
+		c.fsqlProxy.SetAccess(strings.EqualFold(strings.TrimSpace(c.config.RawSQL), "all"), authHandler.APITokenRole)
+	}
 	if c.runtimeState != nil {
 		authHandler.SetRuntimeState(c.runtimeState)
 	}

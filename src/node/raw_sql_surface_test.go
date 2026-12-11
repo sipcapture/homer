@@ -25,6 +25,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/sipcapture/homer-core/src/config"
 	"github.com/sipcapture/homer-core/src/coordinator/sqlvalidator"
+	"github.com/sipcapture/homer-core/src/fsqlauth"
 )
 
 // These tests run raw SQL the way a logged-in user's query reaches a node:
@@ -60,7 +61,8 @@ func assertRawQueryRefused(t *testing.T, n *Node, sql string) {
 // result as text.
 func flightQuery(n *Node, query string) (string, int, error) {
 	fs := &fsqlServer{node: n, lakeName: n.config.DuckLake.LakeName}
-	prepared, err := fs.prepareSQL(query)
+	// These tests are about what full SQL may reach.
+	prepared, err := fs.prepareSQL(fsqlauth.WithFullSQL(context.Background(), true), query)
 	if err != nil {
 		return "", 0, err
 	}

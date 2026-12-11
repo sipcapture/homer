@@ -33,6 +33,11 @@ func (a rawSQLAccess) allowed(c echo.Context) bool {
 	return a.everyone || isAdmin(c)
 }
 
+// SetRawSQLAccess applies coordinator.raw_sql ("admin" or "all").
+func (h *AuthHandler) SetRawSQLAccess(setting string) {
+	h.rawSQL = newRawSQLAccess(setting)
+}
+
 const rawSQLForbidden = "Raw SQL is available to administrators only (coordinator.raw_sql)"
 
 // refuse answers 403 when the caller may not send raw SQL, and reports

@@ -275,11 +275,15 @@ With `admin`, an account that is not an administrator gets `403` from:
 
 In `select`, `group_by` and `order_by` of `POST /api/v4/transactions/search` such an account may call only aggregates and a short list of conversions (`count`, `sum`, `avg`, `min`, `max`, `date_trunc`, `time_bucket`, `round`, `cast`, `lower`, `json_extract_string` and similar), and may not write a subquery or a list.
 
-In the UI these accounts see the refusal in the SQL tab of the search, in the Smart Input widget in SQL mode, and in the Data Chart widget, whose built-in charts are SQL too. Set `"raw_sql": "all"` to keep the behaviour of earlier versions.
+In the UI these accounts get no SQL tab in the search and no Smart Input and Data Chart in the widget list. Such a widget on a dashboard they already have shows a note instead of a refused request. Set `"raw_sql": "all"` to keep the behaviour of earlier versions.
 
 Why the default is `admin`: the SQL validator is a list of things to refuse. Each gap found in it was open to every account. One query can also take all memory of a node, and no list of functions closes that (see [SECURITY.md](SECURITY.md)).
 
-Not covered by this setting: the FlightSQL proxy of the coordinator and the node endpoints. They take one shared token and know no accounts. Treat that token as an administrator credential. Lua scripts can run SQL and could already be written by administrators only. The MCP server (`homer mcp`) calls this API with the token it was given, so its SQL mode needs the token of an administrator.
+The FlightSQL proxy of the coordinator follows the same setting. With `admin`, its shared token (`flightsql_server.auth_token`) and an open proxy run restricted SQL; the API token of an administrator (Settings → Auth tokens, with `api_settings.enable_token_access`) runs full SQL. See [FLIGHTSQL.md](FLIGHTSQL.md#tokens-and-restricted-sql).
+
+`GET /api/v4/me` returns `raw_sql`: whether the account may send SQL. The UI uses it to leave out the SQL tab and the two widgets.
+
+Not covered by this setting: `POST /query` and the Airport catalog of a node. They take `node.flight_server.auth_token`, which is the credential of the coordinator. Do not give it to anything else. Lua scripts can run SQL and could already be written by administrators only. The MCP server (`homer mcp`) calls this API with the token it was given, so its SQL mode needs the token of an administrator.
 
 ### query_timeout_sec
 

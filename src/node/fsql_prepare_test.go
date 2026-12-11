@@ -5,6 +5,7 @@
 package node
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -14,13 +15,13 @@ import (
 func TestPrepareSQLRejectsDML(t *testing.T) {
 	n := &Node{config: &config.NodeConfig{DuckLake: config.DuckLakeConfig{LakeName: "homer_lake"}}}
 	s := newFsqlServer(n, config.FlightSQLServerConfig{}, "homer_lake")
-	if _, err := s.prepareSQL("INSERT INTO t VALUES (1)"); err == nil {
+	if _, err := s.prepareSQL(context.Background(), "INSERT INTO t VALUES (1)"); err == nil {
 		t.Fatal("expected INSERT to be rejected")
 	}
-	if _, err := s.prepareSQL("COPY t TO 'x.parquet'"); err == nil {
+	if _, err := s.prepareSQL(context.Background(), "COPY t TO 'x.parquet'"); err == nil {
 		t.Fatal("expected COPY to be rejected")
 	}
-	q, err := s.prepareSQL("SELECT 1 AS x")
+	q, err := s.prepareSQL(context.Background(), "SELECT 1 AS x")
 	if err != nil {
 		t.Fatalf("SELECT should pass: %v", err)
 	}

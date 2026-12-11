@@ -23,6 +23,35 @@ Auth on FlightSQL is **required**. If `flightsql_server.auth_token` is empty, Ho
 
 The Flight `Handshake` RPC does not require Bearer metadata (Grafana / GizmoSQL / ADBC send it first). Subsequent RPCs accept `Authorization: Bearer <token>`, HTTP Basic with the token as password, or the raw token.
 
+## Tokens and restricted SQL
+
+FlightSQL is raw SQL. The validator of that SQL is a list of things to refuse, and one value such as `repeat('x', 1000000000)` takes its size in memory of a node whatever the row limit. So the token a dashboard is given runs **restricted SQL**:
+
+- the statement is a `SELECT` (or `WITH ... SELECT`), no `SHOW`, `DESCRIBE`, `EXPLAIN`, `PRAGMA`;
+- it calls only functions of a fixed list: aggregates (`count`, `sum`, `avg`, `min`, `max`, `quantile_cont`, ...), window functions, number and time functions (`date_trunc`, `time_bucket`, `epoch_ms`, `strftime`, ...), text functions whose result is not longer than their argument (`lower`, `substr`, `split_part`, `regexp_extract`, ...) and `json_extract`, `json_extract_string`;
+- no `||`, no recursive CTE, no table function, no column list after an alias (`AS t(a, b)`).
+
+Joins, subqueries, CTEs, `GROUP BY`, `ORDER BY`, `LIMIT` and `CASE` work. A refused statement fails with `restricted SQL: function "x" is not available`.
+
+**Coordinator proxy** (`coordinator.flightsql_server`):
+
+| Token | SQL |
+|-------|-----|
+| `flightsql_server.auth_token` (shared), or no token on a proxy without one | restricted; full with `coordinator.raw_sql: "all"` |
+| API token of an administrator (Settings → Auth tokens) | full |
+| any other value | refused |
+
+An API token is sent the same way: `Authorization: Bearer <token>`, or as the password of Basic. It needs `coordinator.api_settings.enable_token_access: true`. It has a name, an expiry and an owner, can be deleted alone, and stops working when its account is disabled. Every API token is made by an administrator today, so every one of them runs full SQL: give dashboards the shared token.
+
+**Node** (`node.flightsql_server`):
+
+| Token | SQL |
+|-------|-----|
+| `node.flight_server.auth_token` — the token the coordinator holds | full |
+| `node.flightsql_server.auth_token`, when it is a different value | restricted; full with `node.flightsql_server.sql: "full"` |
+
+When `node.flightsql_server.auth_token` is empty it is the same value as `node.flight_server.auth_token`, and so runs full SQL: Homer cannot tell a dashboard from the coordinator then. **To restrict a dashboard that connects to a node, set `node.flightsql_server.auth_token` to a value of its own** and give the dashboard that one. The node entry of the coordinator (`coordinator.nodes[].token`) keeps `node.flight_server.auth_token`.
+
 ## Docker Compose
 
 `HOMER_*` environment variables **override** `homer.json`. Setting `node.flightsql_server.enable: true` in JSON has no effect while `HOMER_NODE_FLIGHTSQL_SERVER_ENABLE=false` is set. Enable via env:
@@ -76,7 +105,7 @@ HOMER_COORDINATOR_NODES_0_FLIGHTSQL_SERVER_NAME: node-a.example.internal
 
 Step-by-step datasource setup, proxy configuration, and troubleshooting: **[GRAFANA_INTEGRATION.md](GRAFANA_INTEGRATION.md)**.
 
-1. Enable `node.flightsql_server.enable` and set `auth_token` (required; Grafana uses this token, not the UI JWT).
+1. Enable `node.flightsql_server.enable` and set `auth_token` to a value of its own (required; Grafana uses this token, not the UI JWT, and it then runs [restricted SQL](#tokens-and-restricted-sql)).
 2. Datasource type: **InfluxDB**, version **InfluxQL** or **SQL** / **FlightSQL** per your Grafana build (use the FlightSQL / InfluxDB 3 style URL). GizmoSQL also works.
 3. URL: `grpc://<node-host>:50055` (or `grpc://<coordinator-host>:32010` when using the coordinator proxy and `flightsql_port` on each node entry). Enable TLS only when that listener has `tls_enable` set; Grafana must trust its certificate, and the certificate must match the host in the URL.
 4. Add **Metadata** or **HTTP Headers** so requests include `Authorization: Bearer <token>` (Grafana field names vary by version). Username/password with the token as password is also accepted.

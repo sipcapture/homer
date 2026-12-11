@@ -18,6 +18,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { useRawSqlAllowed } from '@/lib/rawSqlAccess'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Checkbox } from '@/components/ui/checkbox'
 import { apiGet, apiPost } from '@/api'
@@ -342,6 +343,13 @@ export default function SearchPanel({ config, onConfigChange, widgetId }) {
       window.clearTimeout(timer)
     }
   }, [config?.preset, timeRange, timeZone, form?.service_name])
+  // An account that may not send SQL gets no SQL tab; a dashboard saved with
+  // that tab open falls back to the form.
+  const rawSqlAllowed = useRawSqlAllowed()
+  useEffect(() => {
+    if (!rawSqlAllowed && activeTab === 'sql') setActiveTab(storeKey, 'form')
+  }, [rawSqlAllowed, activeTab, storeKey, setActiveTab])
+
   const [llmStatus, setLlmStatus] = useState<{ enabled: boolean; model?: string; provider?: string; reachable?: boolean; key_configured?: boolean } | null>(null)
 
   // Lazy LLM-status probe: only fired the first time the AI tab is opened so
@@ -755,7 +763,7 @@ export default function SearchPanel({ config, onConfigChange, widgetId }) {
         <div className="flex items-center gap-1">
           <TabsList className="flex-1">
             <TabsTrigger value="form">Form</TabsTrigger>
-            <TabsTrigger value="sql">SQL</TabsTrigger>
+            {rawSqlAllowed && <TabsTrigger value="sql">SQL</TabsTrigger>}
             <TabsTrigger value="ai">AI</TabsTrigger>
           </TabsList>
           <Button
