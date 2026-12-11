@@ -20,7 +20,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/sipcapture/homer-core/src/config"
 	"github.com/sipcapture/homer-core/src/coordinator/sqlvalidator"
-	"github.com/sipcapture/homer-core/src/fsqlauth"
 	"github.com/sipcapture/homer-core/src/fsqltls"
 	logger "github.com/sipcapture/homer-core/src/utils/logging"
 	"google.golang.org/grpc"
@@ -44,6 +43,10 @@ type flightSQLProxy struct {
 	listener   net.Listener
 	mu         sync.RWMutex
 	running    bool
+
+	// rawSQLEveryone and apiTokens are set by SetAccess; see flightsql_access.go.
+	rawSQLEveryone bool
+	apiTokens      apiTokenLookup
 }
 
 type flightSQLProxyTicket struct {
@@ -140,7 +143,7 @@ func (p *flightSQLProxy) GetFlightInfoStatement(
 	if query == "" {
 		return nil, status.Error(codes.InvalidArgument, "empty SQL query")
 	}
-	if err := sqlvalidator.ValidateRawSQL(query); err != nil {
+	if err := validateStatement(ctx, query); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "SQL validation failed: %v", err)
 	}
 	ticketBytes, err := json.Marshal(flightSQLProxyTicket{Query: query})
@@ -206,9 +209,14 @@ func (p *flightSQLProxy) DoGetStatement(
 	}
 	query := payload.Query
 	if query == "__tables__" {
+		// The table list is a query of the proxy, not of the client.
 		query = "SHOW ALL TABLES"
-	}
-	if err := sqlvalidator.ValidateRawSQL(query); err != nil {
+		if err := sqlvalidator.ValidateRawSQL(query); err != nil {
+			return nil, nil, status.Errorf(codes.InvalidArgument, "SQL validation failed: %v", err)
+		}
+	} else if err := validateStatement(ctx, query); err != nil {
+		// The ticket comes back from the client, so it is checked again, for
+		// the access this call has.
 		return nil, nil, status.Errorf(codes.InvalidArgument, "SQL validation failed: %v", err)
 	}
 	nodes := p.flightSQLNodes()
@@ -384,7 +392,7 @@ func (p *flightSQLProxy) Start() error {
 		return fmt.Errorf("FlightSQL proxy already running")
 	}
 	addr := fmt.Sprintf("%s:%d", p.cfg.Host, p.cfg.Port)
-	opts := fsqlauth.ServerOptions(p.cfg.AuthToken)
+	opts := p.serverOptions()
 	if p.cfg.TLSEnable {
 		creds, err := fsqltls.ServerCredentials(p.cfg.TLSCert, p.cfg.TLSKey)
 		if err != nil {

@@ -93,9 +93,22 @@ export function getAuthToken(): string {
   return ''
 }
 
+/**
+ * Fired on the window at sign-in and sign-out. What the UI remembers about
+ * the signed-in account (its rights, for one) must not pass to the next one.
+ */
+export const AUTH_CHANGED_EVENT = 'homer-auth-changed'
+
+/** `detail` of AUTH_CHANGED_EVENT: a session began, or one ended. */
+export type AuthChange = 'in' | 'out'
+
 /** remember is ignored; JWT is never persisted in script-visible storage. */
 export function setAuthToken(_token: string, _remember = false): void {
   purgeScriptVisibleTokens()
+  if (typeof window !== 'undefined') {
+    const detail: AuthChange = _token ? 'in' : 'out'
+    window.dispatchEvent(new CustomEvent<AuthChange>(AUTH_CHANGED_EVENT, { detail }))
+  }
 }
 
 export function clearAuthToken(): void {

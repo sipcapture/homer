@@ -117,3 +117,28 @@ func confirmCurrentPassword(c echo.Context, logins *loginThrottle, users *servic
 	}
 	return 0, ""
 }
+
+// APITokenRole reports whether raw is an API token that may be used now, and
+// whether it belongs to an administrator. It applies what the Auth-Token
+// header applies to an HTTP request: token access is enabled, the token is
+// active, not expired and within its call limit, and the account that made it
+// is not disabled. The FlightSQL proxy uses it to accept API tokens.
+func (h *AuthHandler) APITokenRole(ctx context.Context, raw string) (admin, ok bool) {
+	if !h.apiSettings.EnableTokenAccess || h.authTokenSvc == nil {
+		return false, false
+	}
+	ctx, cancel := context.WithTimeout(ctx, accountLookupTimeout)
+	defer cancel()
+	item, err := h.authTokenSvc.LookupValidAPIAccessToken(ctx, raw)
+	if err != nil || item == nil {
+		return false, false
+	}
+	if creator := apiTokenCreator(item); h.userService != nil && creator != "" {
+		state, err := h.userService.AccountState(ctx, creator)
+		if err != nil || (state.Exists && !state.Active) {
+			return false, false
+		}
+	}
+	claims, _ := h.jwtTokenFromAuthTokenItem(item).Claims.(*JWTClaims)
+	return claims != nil && claims.Admin, true
+}

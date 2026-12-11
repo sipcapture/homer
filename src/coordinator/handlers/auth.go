@@ -29,6 +29,9 @@ import (
 
 // AuthHandler handles authentication-related API endpoints
 type AuthHandler struct {
+	// rawSQL is coordinator.raw_sql, reported to the UI in GET /api/v4/me.
+	rawSQL rawSQLAccess
+
 	runtimeState   runtimeStateStore
 	revocations    revocationCache
 	jwtSecret      string

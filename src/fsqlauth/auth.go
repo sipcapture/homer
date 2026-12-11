@@ -140,3 +140,49 @@ func tokenEq(expected, got string) bool {
 	}
 	return subtle.ConstantTimeCompare([]byte(expected), []byte(got)) == 1
 }
+
+// IncomingTokens returns the values a client may have sent as its token, in
+// the forms CheckIncoming accepts: a Bearer value, the password and the user
+// of Basic, a bare authorization value, and auth-token-bin. A server that
+// knows more than one token uses it to look each of them up.
+func IncomingTokens(ctx context.Context) []string {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return nil
+	}
+	var out []string
+	add := func(v string) {
+		if v = strings.TrimSpace(v); v != "" && len(out) < 8 {
+			out = append(out, v)
+		}
+	}
+	for _, header := range md.Get(authorizationHeader) {
+		header = strings.TrimSpace(header)
+		lower := strings.ToLower(header)
+		switch {
+		case strings.HasPrefix(lower, bearerPrefix):
+			add(header[len(bearerPrefix):])
+		case strings.HasPrefix(lower, basicPrefix):
+			b64 := strings.TrimSpace(header[len(basicPrefix):])
+			raw, err := base64.StdEncoding.DecodeString(b64)
+			if err != nil {
+				if raw, err = base64.RawStdEncoding.DecodeString(b64); err != nil {
+					continue
+				}
+			}
+			user, pass, ok := strings.Cut(string(raw), ":")
+			if !ok {
+				add(string(raw))
+				continue
+			}
+			add(pass)
+			add(user)
+		default:
+			add(header)
+		}
+	}
+	for _, v := range md.Get(authTokenBinHeader) {
+		add(v)
+	}
+	return out
+}

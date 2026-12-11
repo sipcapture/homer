@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,6 +38,8 @@ type fsqlServer struct {
 	node     *Node
 	cfg      config.FlightSQLServerConfig
 	lakeName string
+	// internalToken is node.flight_server.auth_token; see authorize.
+	internalToken string
 
 	grpcServer *grpc.Server
 	listener   net.Listener
@@ -52,6 +55,9 @@ func newFsqlServer(node *Node, cfg config.FlightSQLServerConfig, lakeName string
 		node:     node,
 		cfg:      cfg,
 		lakeName: lakeName,
+	}
+	if node != nil && node.config != nil {
+		s.internalToken = node.config.FlightServer.AuthToken
 	}
 	s.RegisterSqlInfo(flightsql.SqlInfoFlightSqlServerName, "homer-core")
 	s.RegisterSqlInfo(flightsql.SqlInfoFlightSqlServerVersion, "1.0")
@@ -75,7 +81,7 @@ func (s *fsqlServer) GetFlightInfoStatement(
 	if query == "" {
 		return nil, status.Error(codes.InvalidArgument, "empty SQL query")
 	}
-	if err := sqlvalidator.ValidateRawSQL(query); err != nil {
+	if err := validateClientSQL(ctx, query); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "SQL validation failed: %v", err)
 	}
 	ticketBytes, err := json.Marshal(fsqlTicketPayload{Query: query})
@@ -104,7 +110,7 @@ func (s *fsqlServer) GetSchemaStatement(
 	if query == "" {
 		return nil, status.Error(codes.InvalidArgument, "empty SQL query")
 	}
-	rewritten, err := s.prepareSQL(query)
+	rewritten, err := s.prepareSQL(ctx, query)
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "SQL validation failed: %v", err)
 	}
@@ -132,7 +138,7 @@ func (s *fsqlServer) DoGetStatement(
 	if payload.Query == "" {
 		return nil, nil, status.Error(codes.InvalidArgument, "empty query in ticket")
 	}
-	query, err := s.prepareSQL(payload.Query)
+	query, err := s.prepareSQL(ctx, payload.Query)
 	if err != nil {
 		return nil, nil, status.Errorf(codes.InvalidArgument, "SQL validation failed: %v", err)
 	}
@@ -163,8 +169,39 @@ func (s *fsqlServer) DoGetStatement(
 	return schema, ch, nil
 }
 
-func (s *fsqlServer) prepareSQL(original string) (string, error) {
-	if err := sqlvalidator.ValidateRawSQL(original); err != nil {
+// validateClientSQL checks SQL as the client sent it, for the access its
+// token has. SQL the node derives from it is checked with ValidateRawSQL: the
+// rewrite adds functions of its own.
+func validateClientSQL(ctx context.Context, query string) error {
+	if fsqlauth.FullSQL(ctx) {
+		return sqlvalidator.ValidateRawSQL(query)
+	}
+	return sqlvalidator.ValidateRestrictedSQL(query)
+}
+
+// authorize accepts the two tokens of the node. node.flight_server.auth_token
+// is the one the coordinator holds; it sends SQL the coordinator already
+// decided on, and gets full SQL. flightsql_server.auth_token, when it is a
+// token of its own, is the one given to clients such as Grafana, and gets
+// restricted SQL unless flightsql_server.sql is "full".
+func (s *fsqlServer) authorize(ctx context.Context) (bool, error) {
+	client := strings.TrimSpace(s.cfg.AuthToken)
+	internal := strings.TrimSpace(s.internalToken)
+	if client == "" && internal == "" {
+		// No token at all: the listener is open, as it was.
+		return true, nil
+	}
+	if internal != "" && fsqlauth.CheckIncoming(ctx, internal) == nil {
+		return true, nil
+	}
+	if client != "" && fsqlauth.CheckIncoming(ctx, client) == nil {
+		return strings.EqualFold(strings.TrimSpace(s.cfg.SQL), "full"), nil
+	}
+	return false, status.Error(codes.Unauthenticated, "invalid or missing Bearer token")
+}
+
+func (s *fsqlServer) prepareSQL(ctx context.Context, original string) (string, error) {
+	if err := validateClientSQL(ctx, original); err != nil {
 		return "", err
 	}
 	rw := &sqlrewrite.Rewriter{LakeName: s.lakeName, DB: s.node.queryDB()}
@@ -185,7 +222,7 @@ func (s *fsqlServer) Start() error {
 		return fmt.Errorf("FlightSQL server already running")
 	}
 	addr := fmt.Sprintf("%s:%d", s.cfg.Host, s.cfg.Port)
-	opts := fsqlauth.ServerOptions(s.cfg.AuthToken)
+	opts := fsqlauth.LevelOptions(s.authorize)
 	if s.cfg.TLSEnable {
 		creds, err := fsqltls.ServerCredentials(s.cfg.TLSCert, s.cfg.TLSKey)
 		if err != nil {

@@ -700,10 +700,17 @@ type FlightServerConfig struct {
 // Grafana (InfluxDB datasource, FlightSQL query language) and other Arrow clients.
 // It is separate from flight_server (DuckDB Airport / PATH descriptors).
 type FlightSQLServerConfig struct {
-	Enable                    bool   `json:"enable" mapstructure:"enable" default:"false"`
-	Host                      string `json:"host" mapstructure:"host" default:"0.0.0.0"`
-	Port                      int    `json:"port" mapstructure:"port" default:"50055"`
-	AuthToken                 string `json:"auth_token" mapstructure:"auth_token" default:""`
+	Enable    bool   `json:"enable" mapstructure:"enable" default:"false"`
+	Host      string `json:"host" mapstructure:"host" default:"0.0.0.0"`
+	Port      int    `json:"port" mapstructure:"port" default:"50055"`
+	AuthToken string `json:"auth_token" mapstructure:"auth_token" default:""`
+	// SQL is what a client with auth_token may send to the FlightSQL server of
+	// a node: "restricted" (default) is SELECT with a fixed list of functions,
+	// "full" is any SQL the validator accepts. It applies when auth_token
+	// differs from node.flight_server.auth_token, the token the coordinator
+	// uses, which always gets full SQL. The coordinator proxy ignores this
+	// key and follows coordinator.raw_sql.
+	SQL                       string `json:"sql" mapstructure:"sql" default:"restricted"`
 	CatalogRefreshIntervalSec int    `json:"catalog_refresh_interval_sec" mapstructure:"catalog_refresh_interval_sec" default:"30"`
 	TLSEnable                 bool   `json:"tls_enable" mapstructure:"tls_enable" default:"false"`
 	TLSCert                   string `json:"tls_cert" mapstructure:"tls_cert" default:""`

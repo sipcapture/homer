@@ -122,7 +122,8 @@ The Node module exposes **DuckDB Airport** on `flight_server` (Arrow Flight with
 | `enable` | bool | false | Listen for Apache Arrow FlightSQL (separate from Airport) |
 | `host` | string | "0.0.0.0" | Listen address |
 | `port` | int | 50055 | gRPC FlightSQL port |
-| `auth_token` | string | "" | If set, require `Authorization: Bearer <token>` |
+| `auth_token` | string | "" | If set, require `Authorization: Bearer <token>`. Empty: the value of `flight_server.auth_token` is used. A value of its own runs restricted SQL; `flight_server.auth_token` is accepted here too and runs full SQL ([FLIGHTSQL.md](FLIGHTSQL.md#tokens-and-restricted-sql)) |
+| `sql` | string | "restricted" | What a client with `auth_token` may send when that token differs from `flight_server.auth_token`: `restricted` or `full` |
 | `catalog_refresh_interval_sec` | int | 30 | Periodic DuckDB reconnect (re-ATTACH volumes on a fresh handle) when not using a shared writer DB; avoids DuckLake ObjectCache growth from in-place `DETACH`/`ATTACH` |
 
 See [FLIGHTSQL.md](FLIGHTSQL.md) for Grafana setup and coordinator proxy (`coordinator.flightsql_server`, default port **32010**).

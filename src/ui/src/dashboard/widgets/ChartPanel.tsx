@@ -3,6 +3,7 @@ import { useDashboard, useWidgetSearch } from '../context/DashboardContext'
 import uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
 import { Settings2 } from 'lucide-react'
+import { apiErrorText } from '../../lib/apiError'
 import { Button } from '@/components/ui/button'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 
@@ -321,6 +322,7 @@ export default function ChartPanel({ widgetId, config, onConfigChange }: ChartPa
   const chartRef = useRef<uPlot | null>(null)
   const [rows, setRows] = useState<Record<string, unknown>[]>([])
   const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
   const [showSettings, setShowSettings] = useState(false)
   const [columns, setColumns] = useState<string[]>([])
   const [numericColumns, setNumericColumns] = useState<string[]>([])
@@ -335,6 +337,7 @@ export default function ChartPanel({ widgetId, config, onConfigChange }: ChartPa
   const runQuery = useCallback(async (sd: SearchPayload) => {
     if (!sd) return
     setLoading(true)
+    setError('')
     try {
       const useSql = Boolean(sd.useSqlEndpoint && sd.sql?.trim())
       const useMcp = Boolean(sd.useMcpEndpoint && sd.nl_query?.trim())
@@ -361,7 +364,13 @@ export default function ChartPanel({ widgetId, config, onConfigChange }: ChartPa
         credentials: 'include',
         body,
       })
-      if (!res.ok) return
+      if (!res.ok) {
+        // A refused or failed search used to leave the last chart on screen
+        // with nothing to tell it was stale.
+        setRows([])
+        setError(apiErrorText(res.status, await res.text()))
+        return
+      }
       const data = await res.json()
       const items: Record<string, unknown>[] = data?.data?.items || []
 
@@ -370,8 +379,9 @@ export default function ChartPanel({ widgetId, config, onConfigChange }: ChartPa
       setColumns(cols)
       setNumericColumns(numCols)
       setRows(items)
-    } catch {
-      // ignore
+    } catch (e: unknown) {
+      setRows([])
+      setError(e instanceof Error ? e.message : String(e))
     } finally {
       setLoading(false)
     }
@@ -605,9 +615,14 @@ export default function ChartPanel({ widgetId, config, onConfigChange }: ChartPa
           Loading...
         </div>
       )}
-      {!rows.length && !loading && (
+      {!rows.length && !loading && !error && (
         <div className="absolute inset-0 flex items-center justify-center text-xs text-muted-foreground">
           Waiting for search data...
+        </div>
+      )}
+      {!loading && error && (
+        <div role="alert" className="absolute inset-0 flex items-center justify-center p-3 text-center text-xs text-destructive">
+          {error}
         </div>
       )}
       <div ref={containerRef} className="relative flex-1 min-h-0" />
