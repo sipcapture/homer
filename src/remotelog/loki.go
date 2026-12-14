@@ -100,7 +100,7 @@ func (l *Loki) Send(hep *decoder.HEP) error {
 	}
 
 	select {
-	case l.inputCh <- hep:
+	case l.inputCh <- detach(hep):
 		return nil
 	default:
 		return fmt.Errorf("Loki buffer full")

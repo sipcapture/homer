@@ -72,3 +72,18 @@ func ShouldProcess(protoType uint32, filter []int) bool {
 	}
 	return false
 }
+
+// detach returns a copy of hep that the client can keep after Send returns.
+// The writer releases every packet to the decoder pool once its Send calls are
+// done, and the next decoded packet reuses that HEP and its SipMsg, so a queued
+// pointer to them would be read while it holds another packet. The strings
+// are shared: they are immutable and the pool does not reuse them.
+func detach(hep *decoder.HEP) *decoder.HEP {
+	c := *hep
+	if hep.SIP != nil {
+		sip := *hep.SIP
+		sip.CustomHeader = nil // the pool clears this map in place on release
+		c.SIP = &sip
+	}
+	return &c
+}

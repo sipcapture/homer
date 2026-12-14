@@ -57,7 +57,7 @@ func (l *LineProto) Send(hep *decoder.HEP) error {
 	}
 
 	select {
-	case l.inputCh <- hep:
+	case l.inputCh <- detach(hep):
 		return nil
 	default:
 		return fmt.Errorf("LineProto buffer full")
