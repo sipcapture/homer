@@ -417,6 +417,22 @@ path and would read that component as a column the table does not have.
 
 Leaving `engine` unset (or `"duckdb"`) uses the DuckLake merge.
 
+### Writer schema changes across upgrades
+
+A release that adds a column to a HEP table (for example `isup_body` on
+`hep_proto_1_call`) keeps writing into the same `date=` partition as the
+previous binary. The native merge unions Arrow schemas by column name and
+fills columns missing from older files with nulls, so mixed partitions stay
+mergeable. Reads already did that via DuckDB; compaction now matches.
+
+If you are on a build that still panics with `arrow/array: table schema
+mismatch` on native merge after such an upgrade, either turn compaction off
+until you upgrade (`storage.ducklake.compaction.enable=false`), or archive the
+pre-upgrade parquet for that partition and run `homer system --rebuild-catalog`.
+`homer system --compaction-repair` exits non-zero when it refuses to touch a
+table whose files are all missing, so automation can tell refusal from a
+clean repair.
+
 ### Catalog protection ([sipcapture/homer#1048](https://github.com/sipcapture/homer/issues/1048))
 
 Up to 11.0.355 the native engine backed up the live catalog by opening it with

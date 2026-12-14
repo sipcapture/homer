@@ -217,7 +217,10 @@ func (e *errUnsupportedSchema) Error() string {
 		e.column, e.from, e.to)
 }
 
-// verifyRoundTrip checks that writing outSchema reproduces src's column types.
+// verifyRoundTrip checks that writing outSchema reproduces each of src's column
+// types, matched by name. outSchema may be a superset of src (schema evolution
+// across writer versions); columns present only in outSchema are not checked
+// against this particular source file.
 //
 // The Arrow bridge silently degrades types it cannot represent exactly — HUGEINT
 // comes back as DOUBLE, for example — and DuckLake then rejects the merged file at
@@ -229,15 +232,21 @@ func verifyRoundTrip(src *schema.Schema, outSchema *arrow.Schema, props *parquet
 	if err != nil {
 		return fmt.Errorf("derive output parquet schema: %w", err)
 	}
-	if got.NumColumns() != src.NumColumns() {
-		return &errUnsupportedSchema{
-			column: "<all>",
-			from:   fmt.Sprintf("%d columns", src.NumColumns()),
-			to:     fmt.Sprintf("%d columns", got.NumColumns()),
-		}
+	byName := make(map[string]int, got.NumColumns())
+	for i := 0; i < got.NumColumns(); i++ {
+		byName[got.Column(i).Name()] = i
 	}
 	for i := 0; i < src.NumColumns(); i++ {
-		want, have := src.Column(i), got.Column(i)
+		want := src.Column(i)
+		idx, ok := byName[want.Name()]
+		if !ok {
+			return &errUnsupportedSchema{
+				column: want.Name(),
+				from:   fmt.Sprintf("%s/%s", want.PhysicalType(), want.LogicalType()),
+				to:     "missing from unified output schema",
+			}
+		}
+		have := got.Column(idx)
 		if want.PhysicalType() == have.PhysicalType() &&
 			want.LogicalType().Equals(have.LogicalType()) {
 			continue
@@ -249,6 +258,96 @@ func verifyRoundTrip(src *schema.Schema, outSchema *arrow.Schema, props *parquet
 		}
 	}
 	return nil
+}
+
+// unifyArrowSchemas builds the column-name union of schemas, preserving the
+// order of the first schema and appending fields discovered later. A column that
+// appears in more than one schema must keep a compatible Arrow type; the first
+// occurrence wins. Missing columns are filled with nulls at write time (see
+// projectTableToSchema), matching how DuckDB reads mixed-schema partitions.
+func unifyArrowSchemas(schemas []*arrow.Schema) (*arrow.Schema, error) {
+	if len(schemas) == 0 {
+		return nil, fmt.Errorf("unifyArrowSchemas: no schemas")
+	}
+	fields := append([]arrow.Field(nil), schemas[0].Fields()...)
+	seen := make(map[string]int, len(fields))
+	for i, f := range fields {
+		seen[f.Name] = i
+	}
+	for _, sc := range schemas[1:] {
+		for _, f := range sc.Fields() {
+			if idx, ok := seen[f.Name]; ok {
+				have := fields[idx]
+				if !arrow.TypeEqual(have.Type, f.Type) {
+					return nil, fmt.Errorf("column %q type conflict: %s vs %s",
+						f.Name, have.Type, f.Type)
+				}
+				// Prefer nullable if either side allows nulls (old files omit a
+				// later-added column entirely).
+				if f.Nullable && !have.Nullable {
+					fields[idx].Nullable = true
+				}
+				continue
+			}
+			seen[f.Name] = len(fields)
+			fields = append(fields, f)
+		}
+	}
+	md := schemas[0].Metadata()
+	return arrow.NewSchema(fields, &md), nil
+}
+
+// projectTableToSchema rebuilds tbl so its columns match target by name. Columns
+// present in tbl keep their data (types must match); columns only in target are
+// filled with nulls. The returned table owns its columns and must be Release()'d.
+func projectTableToSchema(tbl arrow.Table, target *arrow.Schema) (arrow.Table, error) {
+	if tbl.Schema().Equal(target) {
+		tbl.Retain()
+		return tbl, nil
+	}
+	srcIdx := make(map[string]int, tbl.NumCols())
+	for i, f := range tbl.Schema().Fields() {
+		srcIdx[f.Name] = i
+	}
+	nRows := int(tbl.NumRows())
+	cols := make([]arrow.Column, target.NumFields())
+	var owned []interface{ Release() }
+	fail := func(err error) (arrow.Table, error) {
+		for _, o := range owned {
+			o.Release()
+		}
+		return nil, err
+	}
+	for i, f := range target.Fields() {
+		if si, ok := srcIdx[f.Name]; ok {
+			src := tbl.Column(si)
+			if !arrow.TypeEqual(src.DataType(), f.Type) {
+				return fail(fmt.Errorf("column %q type mismatch: have %s, want %s",
+					f.Name, src.DataType(), f.Type))
+			}
+			// Rebuild the column against the target field so nullability /
+			// metadata match the writer schema exactly (Equal check in WriteTable).
+			chunked := src.Data()
+			chunked.Retain()
+			owned = append(owned, chunked)
+			col := arrow.NewColumn(f, chunked)
+			owned = append(owned, col)
+			cols[i] = *col
+			continue
+		}
+		arr := array.MakeArrayOfNull(memory.DefaultAllocator, f.Type, nRows)
+		owned = append(owned, arr)
+		chunked := arrow.NewChunked(f.Type, []arrow.Array{arr})
+		owned = append(owned, chunked)
+		col := arrow.NewColumn(f, chunked)
+		owned = append(owned, col)
+		cols[i] = *col
+	}
+	out := array.NewTable(target, cols, int64(nRows))
+	for _, o := range owned {
+		o.Release()
+	}
+	return out, nil
 }
 
 // maxRowGroupBytes returns the uncompressed size of the file's largest row group,
@@ -273,36 +372,81 @@ func maxRowGroupBytes(path string) (int64, error) {
 // parquet file at outPath, copying one row group at a time so peak memory is
 // bounded by the largest single row group rather than the whole partition.
 //
-// The output reuses the first source file's Arrow schema and column
-// compression codec so DuckLake/DuckDB read it identically to native files.
-func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string) (mergeResult, error) {
+// The output schema is the column-name union of every source file (missing
+// columns written as null), so a partition that spans a writer schema change
+// — e.g. hep_proto_1_call before/after isup_body — still merges. Compression
+// codec is taken from the first source file so DuckLake/DuckDB read the result
+// identically to native files.
+//
+// Panics from the Arrow stack (schema mismatches used to panic inside
+// array.NewTable) are recovered so the caller gets an error and any partial
+// outPath is removed — an aborted merge must not leave footer-less debris.
+func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string) (mr mergeResult, err error) {
 	if len(srcPaths) == 0 {
 		return mergeResult{}, fmt.Errorf("mergeParquetFiles: no source files")
 	}
 
-	first, err := file.OpenParquetFile(srcPaths[0], false)
-	if err != nil {
-		return mergeResult{}, fmt.Errorf("open %s: %w", srcPaths[0], err)
-	}
-	codec := compress.Codecs.Snappy
-	if first.NumRowGroups() > 0 {
-		if cc, err := first.RowGroup(0).MetaData().ColumnChunk(0); err == nil {
-			codec = cc.Compression()
+	var (
+		fw      *pqarrow.FileWriter
+		created bool
+	)
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("merge panic: %v", r)
+			mr = mergeResult{}
 		}
+		if fw != nil {
+			_ = fw.Close()
+			fw = nil
+		}
+		if err != nil && created {
+			_ = os.Remove(outPath)
+		}
+	}()
+
+	readers := make([]*file.Reader, len(srcPaths))
+	defer func() {
+		for _, rdr := range readers {
+			if rdr != nil {
+				_ = rdr.Close()
+			}
+		}
+	}()
+
+	arrowSchemas := make([]*arrow.Schema, len(srcPaths))
+	jsonNames := make(map[string]bool)
+	codec := compress.Codecs.Snappy
+	for i, src := range srcPaths {
+		rdr, openErr := file.OpenParquetFile(src, false)
+		if openErr != nil {
+			return mergeResult{}, fmt.Errorf("open %s: %w", src, openErr)
+		}
+		readers[i] = rdr
+		if i == 0 && rdr.NumRowGroups() > 0 {
+			if cc, ccErr := rdr.RowGroup(0).MetaData().ColumnChunk(0); ccErr == nil {
+				codec = cc.Compression()
+			}
+		}
+		for name := range jsonLogicalColumns(rdr.MetaData().Schema) {
+			jsonNames[name] = true
+		}
+		fr, frErr := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
+		if frErr != nil {
+			return mergeResult{}, fmt.Errorf("arrow reader %s: %w", src, frErr)
+		}
+		sc, scErr := fr.Schema()
+		if scErr != nil {
+			return mergeResult{}, fmt.Errorf("schema %s: %w", src, scErr)
+		}
+		arrowSchemas[i] = sc
 	}
-	firstReader, err := pqarrow.NewFileReader(first, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
+
+	unified, err := unifyArrowSchemas(arrowSchemas)
 	if err != nil {
-		_ = first.Close()
-		return mergeResult{}, fmt.Errorf("arrow reader %s: %w", srcPaths[0], err)
+		return mergeResult{}, err
 	}
-	arrowSchema, err := firstReader.Schema()
+	outSchema, jsonCols, err := jsonAnnotatedSchema(unified, jsonNames)
 	if err != nil {
-		_ = first.Close()
-		return mergeResult{}, fmt.Errorf("schema %s: %w", srcPaths[0], err)
-	}
-	outSchema, jsonCols, err := jsonAnnotatedSchema(arrowSchema, jsonLogicalColumns(first.MetaData().Schema))
-	if err != nil {
-		_ = first.Close()
 		return mergeResult{}, err
 	}
 
@@ -311,47 +455,31 @@ func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string) (
 		parquet.WithCreatedBy("homer-native-compactor"),
 	)
 	// Checked before anything is written, so an unsupported column costs nothing.
-	if err := verifyRoundTrip(first.MetaData().Schema, outSchema, writerProps); err != nil {
-		_ = first.Close()
-		return mergeResult{}, err
+	// Every source must round-trip its own columns through the unified schema.
+	for i, src := range srcPaths {
+		if err := verifyRoundTrip(readers[i].MetaData().Schema, outSchema, writerProps); err != nil {
+			return mergeResult{}, fmt.Errorf("%s: %w", src, err)
+		}
 	}
 
 	out, err := os.Create(outPath)
 	if err != nil {
-		_ = first.Close()
 		return mergeResult{}, fmt.Errorf("create %s: %w", outPath, err)
 	}
+	created = true
 
-	fw, err := pqarrow.NewFileWriter(outSchema, out, writerProps, pqarrow.DefaultWriterProps())
+	fw, err = pqarrow.NewFileWriter(outSchema, out, writerProps, pqarrow.DefaultWriterProps())
 	if err != nil {
-		_ = first.Close()
 		_ = out.Close()
-		_ = os.Remove(outPath)
 		return mergeResult{}, fmt.Errorf("parquet writer %s: %w", outPath, err)
 	}
 
 	var totalRows int64
-	fail := func(err error) (mergeResult, error) {
-		_ = fw.Close()
-		_ = out.Close()
-		_ = os.Remove(outPath)
-		return mergeResult{}, err
-	}
-
 	for idx, src := range srcPaths {
-		var rdr *file.Reader
-		if idx == 0 {
-			rdr = first
-		} else {
-			rdr, err = file.OpenParquetFile(src, false)
-			if err != nil {
-				return fail(fmt.Errorf("open %s: %w", src, err))
-			}
-		}
-		fr, err := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
-		if err != nil {
-			_ = rdr.Close()
-			return fail(fmt.Errorf("arrow reader %s: %w", src, err))
+		rdr := readers[idx]
+		fr, frErr := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
+		if frErr != nil {
+			return mergeResult{}, fmt.Errorf("arrow reader %s: %w", src, frErr)
 		}
 		// ReadRowGroups needs explicit leaf-column indices; a nil slice reads
 		// zero columns. Build the full column set for this file.
@@ -361,47 +489,54 @@ func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string) (
 			cols[i] = i
 		}
 		for rg := 0; rg < rdr.NumRowGroups(); rg++ {
-			tbl, err := fr.ReadRowGroups(ctx, cols, []int{rg})
-			if err != nil {
-				_ = rdr.Close()
-				return fail(fmt.Errorf("read row group %d of %s: %w", rg, src, err))
+			tbl, readErr := fr.ReadRowGroups(ctx, cols, []int{rg})
+			if readErr != nil {
+				return mergeResult{}, fmt.Errorf("read row group %d of %s: %w", rg, src, readErr)
 			}
 			rows := tbl.NumRows()
 			chunk := rows
 			if chunk <= 0 {
 				chunk = 1
 			}
-			toWrite := tbl
+			// Project onto the pre-annotation unified schema (JSON columns are
+			// still plain binary here, matching what pqarrow reads back). Then
+			// retypeJSONColumns promotes those fields to the writer schema.
+			projected, projErr := projectTableToSchema(tbl, unified)
+			tbl.Release()
+			if projErr != nil {
+				return mergeResult{}, fmt.Errorf("project row group %d of %s: %w", rg, src, projErr)
+			}
+			toWrite := projected
 			if len(jsonCols) > 0 {
-				retyped, err := retypeJSONColumns(tbl, outSchema, jsonCols)
-				if err != nil {
-					tbl.Release()
-					_ = rdr.Close()
-					return fail(fmt.Errorf("retype row group %d of %s: %w", rg, src, err))
+				retyped, retypeErr := retypeJSONColumns(projected, outSchema, jsonCols)
+				projected.Release()
+				if retypeErr != nil {
+					return mergeResult{}, fmt.Errorf("retype row group %d of %s: %w", rg, src, retypeErr)
 				}
 				toWrite = retyped
+			} else if !projected.Schema().Equal(outSchema) {
+				// No JSON rewrite, but writer schema must match exactly.
+				projected.Release()
+				return mergeResult{}, fmt.Errorf("row group %d of %s: projected schema does not match writer", rg, src)
 			}
-			err = fw.WriteTable(toWrite, chunk)
-			if toWrite != tbl {
-				toWrite.Release()
-			}
-			tbl.Release()
-			if err != nil {
-				_ = rdr.Close()
-				return fail(fmt.Errorf("write row group %d of %s: %w", rg, src, err))
+			writeErr := fw.WriteTable(toWrite, chunk)
+			toWrite.Release()
+			if writeErr != nil {
+				return mergeResult{}, fmt.Errorf("write row group %d of %s: %w", rg, src, writeErr)
 			}
 			totalRows += rows
 		}
 		_ = rdr.Close()
+		readers[idx] = nil
 	}
 
 	// fw.Close() flushes the footer and closes the underlying *os.File, so the
 	// output file must not be closed again here.
-	if err := fw.Close(); err != nil {
-		_ = out.Close()
-		_ = os.Remove(outPath)
-		return mergeResult{}, fmt.Errorf("close parquet writer %s: %w", outPath, err)
+	if closeErr := fw.Close(); closeErr != nil {
+		fw = nil
+		return mergeResult{}, fmt.Errorf("close parquet writer %s: %w", outPath, closeErr)
 	}
+	fw = nil
 
 	info, err := os.Stat(outPath)
 	if err != nil {
@@ -411,6 +546,7 @@ func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string) (
 	if err != nil {
 		return mergeResult{}, err
 	}
+	created = false // success: keep outPath
 	return mergeResult{
 		recordCount:   totalRows,
 		fileSizeBytes: info.Size(),
