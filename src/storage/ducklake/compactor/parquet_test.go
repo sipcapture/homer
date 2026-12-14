@@ -4,15 +4,18 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	"github.com/apache/arrow-go/v18/parquet/schema"
 )
 
 func testSchema() *arrow.Schema {
@@ -141,5 +144,157 @@ func TestMergeParquetFiles(t *testing.T) {
 	defer rdr.Close()
 	if got := rdr.NumRows(); got != 5 {
 		t.Errorf("merged NumRows = %d, want 5", got)
+	}
+}
+
+// callLikeSchema mirrors hep_proto_1_call enough to hit the JSON retype path
+// that used to panic on mixed writer versions (#1160): data_extra is JSON, and
+// isup_body is the column added in a later release.
+func callLikeSchema(withISUP bool) *arrow.Schema {
+	jt, err := extensions.NewJSONType(arrow.BinaryTypes.String)
+	if err != nil {
+		panic(err)
+	}
+	fields := []arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		{Name: "data_extra", Type: jt, Nullable: true},
+	}
+	if withISUP {
+		fields = append(fields, arrow.Field{
+			Name: "isup_body", Type: arrow.BinaryTypes.Binary, Nullable: true,
+		})
+	}
+	return arrow.NewSchema(fields, nil)
+}
+
+func writeCallLikeParquet(t *testing.T, path string, withISUP bool, ids []int64, extras []string, bodies [][]byte) {
+	t.Helper()
+	schema := callLikeSchema(withISUP)
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	props := parquet.NewWriterProperties(
+		parquet.WithCompression(compress.Codecs.Snappy),
+		parquet.WithCreatedBy("homer-native-compactor"),
+	)
+	w, err := pqarrow.NewFileWriter(schema, f, props, pqarrow.DefaultWriterProps())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	defer b.Release()
+	b.Field(0).(*array.Int64Builder).AppendValues(ids, nil)
+	jb := b.Field(1).(*array.ExtensionBuilder)
+	for _, e := range extras {
+		if err := jb.AppendValueFromString(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if withISUP {
+		bb := b.Field(2).(*array.BinaryBuilder)
+		for _, body := range bodies {
+			if body == nil {
+				bb.AppendNull()
+			} else {
+				bb.Append(body)
+			}
+		}
+	}
+	rec := b.NewRecord()
+	defer rec.Release()
+	if err := w.WriteBuffered(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestMergeParquetFilesSchemaEvolution is the #1160 regression: a date partition
+// that holds files from two writer versions (without / with isup_body) must merge
+// without panicking, filling the new column with nulls for older rows.
+func TestMergeParquetFilesSchemaEvolution(t *testing.T) {
+	dir := t.TempDir()
+	oldPath := filepath.Join(dir, "old.parquet")
+	newPath := filepath.Join(dir, "new.parquet")
+	out := filepath.Join(dir, "out.parquet")
+
+	writeCallLikeParquet(t, oldPath, false,
+		[]int64{1, 2}, []string{`{"a":1}`, `{"a":2}`}, nil)
+	writeCallLikeParquet(t, newPath, true,
+		[]int64{3}, []string{`{"a":3}`}, [][]byte{[]byte("isup")})
+
+	// Both orderings: old-first (writer starts without isup_body) and new-first.
+	for _, srcs := range [][]string{
+		{oldPath, newPath},
+		{newPath, oldPath},
+	} {
+		out = filepath.Join(dir, "out-"+filepath.Base(srcs[0])+".parquet")
+		mr, err := mergeParquetFiles(context.Background(), srcs, out)
+		if err != nil {
+			t.Fatalf("merge %v: %v", srcs, err)
+		}
+		if mr.recordCount != 3 {
+			t.Fatalf("merge %v: recordCount=%d, want 3", srcs, mr.recordCount)
+		}
+		rdr, err := file.OpenParquetFile(out, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rdr.NumRows() != 3 {
+			t.Errorf("merge %v: NumRows=%d, want 3", srcs, rdr.NumRows())
+		}
+		// Unified output must carry isup_body and keep JSON logical type on data_extra.
+		names := map[string]bool{}
+		var dataExtraJSON bool
+		for i := 0; i < rdr.MetaData().Schema.NumColumns(); i++ {
+			col := rdr.MetaData().Schema.Column(i)
+			names[col.Name()] = true
+			if col.Name() == "data_extra" {
+				_, dataExtraJSON = col.LogicalType().(schema.JSONLogicalType)
+			}
+		}
+		_ = rdr.Close()
+		if !names["isup_body"] {
+			t.Errorf("merge %v: output missing isup_body", srcs)
+		}
+		if !dataExtraJSON {
+			t.Errorf("merge %v: data_extra lost JSON logical type", srcs)
+		}
+	}
+}
+
+func TestMergeParquetFilesCleansPartialOutputOnError(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.parquet")
+	writeTestParquet(t, a, []int64{1}, []string{"x"})
+	missing := filepath.Join(dir, "missing.parquet")
+	out := filepath.Join(dir, "out.parquet")
+
+	_, err := mergeParquetFiles(context.Background(), []string{a, missing}, out)
+	if err == nil {
+		t.Fatal("expected error for missing source")
+	}
+	if _, statErr := os.Stat(out); !os.IsNotExist(statErr) {
+		t.Fatalf("partial output %s should have been removed after failed merge", out)
+	}
+	if !strings.Contains(err.Error(), "open") && !strings.Contains(err.Error(), "missing") {
+		t.Errorf("error = %v, want open/missing", err)
+	}
+}
+
+func TestUnifyArrowSchemasAppendsNewColumns(t *testing.T) {
+	old := callLikeSchema(false)
+	newer := callLikeSchema(true)
+	got, err := unifyArrowSchemas([]*arrow.Schema{old, newer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.NumFields() != 3 {
+		t.Fatalf("fields=%d, want 3", got.NumFields())
+	}
+	if got.Field(2).Name != "isup_body" {
+		t.Errorf("Field(2)=%q, want isup_body", got.Field(2).Name)
 	}
 }
