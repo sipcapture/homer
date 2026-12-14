@@ -83,7 +83,7 @@ func (e *Elasticsearch) Send(hep *decoder.HEP) error {
 	}
 
 	select {
-	case e.inputCh <- hep:
+	case e.inputCh <- detach(hep):
 		return nil
 	default:
 		return fmt.Errorf("Elasticsearch buffer full")
