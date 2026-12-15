@@ -1,6 +1,6 @@
 module github.com/sipcapture/homer-core/src
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.14.0
