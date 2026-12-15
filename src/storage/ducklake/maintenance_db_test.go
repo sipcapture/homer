@@ -124,7 +124,8 @@ func TestMaintenanceDBConcurrentWithWriterFlush(t *testing.T) {
 		for i := 0; i < 10; i++ {
 			for _, stmt := range []string{
 				`CALL ducklake_merge_adjacent_files('lake', 't', schema => 'main')`,
-				`CALL ducklake_expire_snapshots('lake', older_than => NOW()::TIMESTAMPTZ)`,
+				// Expire-everything cutoff one day ahead; NOW() is wrong after local midnight east of UTC (#1165).
+				`CALL ducklake_expire_snapshots('lake', older_than => (NOW() + INTERVAL 1 DAY)::TIMESTAMPTZ)`,
 				`CALL ducklake_cleanup_old_files('lake', cleanup_all => true)`,
 			} {
 				catalogMu.Lock()
