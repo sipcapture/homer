@@ -117,8 +117,9 @@ func TestMaintenanceAfterNativeKeepsRegisteredFiles(t *testing.T) {
 
 	// The aggressive end of the range: expire everything, then clean up. This is
 	// what a node with a short snapshot_expire_interval_sec does.
+	// "Expire everything": a cutoff one day ahead. DuckLake on a SQLite catalog compares the text snapshot_time (local offset) with the cutoff wrongly while the local date is ahead of the UTC date, so NOW() expires nothing in the hours after local midnight east of UTC (#1165).
 	for _, stmt := range []string{
-		`CALL ducklake_expire_snapshots('lake', older_than => NOW())`,
+		`CALL ducklake_expire_snapshots('lake', older_than => NOW() + INTERVAL 1 DAY)`,
 		`CALL ducklake_cleanup_old_files('lake', cleanup_all => true)`,
 		`CALL ducklake_delete_orphaned_files('lake', cleanup_all => true)`,
 	} {
@@ -169,8 +170,9 @@ func TestCatalogReadableAfterReattach(t *testing.T) {
 	if _, err := CompactTable(context.Background(), f.options(), f.table); err != nil {
 		t.Fatalf("CompactTable: %v", err)
 	}
+	// Expire-everything cutoff one day ahead; NOW() is wrong after local midnight east of UTC (#1165).
 	for _, stmt := range []string{
-		`CALL ducklake_expire_snapshots('lake', older_than => NOW())`,
+		`CALL ducklake_expire_snapshots('lake', older_than => NOW() + INTERVAL 1 DAY)`,
 		`CALL ducklake_cleanup_old_files('lake', cleanup_all => true)`,
 	} {
 		if _, err := f.db.Exec(stmt); err != nil {
@@ -231,6 +233,52 @@ func TestCatalogReadableAfterReattach(t *testing.T) {
 	if rowsAfter != rowsBefore+1 {
 		t.Errorf("row count after re-attach insert = %d, want %d", rowsAfter, rowsBefore+1)
 	}
+}
+
+// TestExpireAllCutoffCoversLocalMidnight is a clock-independent regression for
+// #1165: DuckLake on a SQLite catalog mis-compares text snapshot_time values
+// that sit between local midnight and 00:00 UTC. An "expire everything" cutoff
+// one day ahead of the rewritten window must still drop all but the latest
+// snapshot without depending on the wall clock.
+func TestExpireAllCutoffCoversLocalMidnight(t *testing.T) {
+	f := newLakeFixture(t)
+	for i := int64(0); i < 3; i++ {
+		f.insertBatch(t, "2026-05-30", i*10, i*10+10)
+	}
+	rowsBefore := f.count(t)
+
+	// Put every snapshot into the post-midnight +01 window that NOW() fails to
+	// cover until the cutoff crosses 00:00 UTC.
+	f.mustExec(t, `UPDATE __ducklake_metadata_lake.ducklake_snapshot
+		SET snapshot_time = '2026-12-15 00:49:' || lpad(snapshot_id::VARCHAR, 2, '0') || '.5+01'`)
+
+	var before int64
+	if err := f.db.QueryRow(
+		`SELECT COUNT(*) FROM __ducklake_metadata_lake.ducklake_snapshot`).Scan(&before); err != nil {
+		t.Fatalf("count snapshots before expire: %v", err)
+	}
+	if before < 2 {
+		t.Fatalf("need at least 2 snapshots to expire, got %d", before)
+	}
+	t.Logf("snapshots before expire: %d (DuckLake alone with cutoff 00:50+01 would expire 0 of these)", before)
+
+	if _, err := f.db.Exec(
+		`CALL ducklake_expire_snapshots('lake', older_than => TIMESTAMPTZ '2026-12-15 00:50:00+01' + INTERVAL 1 DAY)`); err != nil {
+		t.Fatalf("expire_snapshots: %v", err)
+	}
+
+	var after int64
+	if err := f.db.QueryRow(
+		`SELECT COUNT(*) FROM __ducklake_metadata_lake.ducklake_snapshot`).Scan(&after); err != nil {
+		t.Fatalf("count snapshots after expire: %v", err)
+	}
+	if after != 1 {
+		t.Errorf("snapshots after expire = %d, want 1 (latest only)", after)
+	}
+	if got := f.count(t); got != rowsBefore {
+		t.Errorf("row count = %d, want %d", got, rowsBefore)
+	}
+	f.assertCatalogHealthy(t)
 }
 
 // TestNativeCompactionUnderConcurrentIngest runs compaction cycles while ingest
