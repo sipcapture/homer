@@ -248,9 +248,10 @@ func TestExpireAllCutoffCoversLocalMidnight(t *testing.T) {
 	rowsBefore := f.count(t)
 
 	// Put every snapshot into the post-midnight +01 window that NOW() fails to
-	// cover until the cutoff crosses 00:00 UTC.
+	// cover until the cutoff crosses 00:00 UTC. Seconds use snapshot_id % 60 so
+	// the timestamp stays valid if the fixture ever creates 60+ snapshots.
 	f.mustExec(t, `UPDATE __ducklake_metadata_lake.ducklake_snapshot
-		SET snapshot_time = '2026-12-15 00:49:' || lpad(snapshot_id::VARCHAR, 2, '0') || '.5+01'`)
+		SET snapshot_time = '2026-12-15 00:49:' || lpad((snapshot_id % 60)::VARCHAR, 2, '0') || '.5+01'`)
 
 	var before int64
 	if err := f.db.QueryRow(
@@ -278,7 +279,7 @@ func TestExpireAllCutoffCoversLocalMidnight(t *testing.T) {
 	if got := f.count(t); got != rowsBefore {
 		t.Errorf("row count = %d, want %d", got, rowsBefore)
 	}
-	f.assertCatalogHealthy(t)
+	f.assertSnapshotsHealthy(t)
 }
 
 // TestNativeCompactionUnderConcurrentIngest runs compaction cycles while ingest

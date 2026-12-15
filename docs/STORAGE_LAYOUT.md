@@ -264,6 +264,11 @@ LIMIT 10;
 CALL ducklake_expire_snapshots('homer_lake', 
   older_than => CAST(NOW() - INTERVAL '1 hour' AS TIMESTAMPTZ));
 
+-- Expire all but latest. On a SQLite catalog, plain NOW() can miss snapshots
+-- between local midnight and 00:00 UTC (#1165); give the cutoff a day of slack.
+CALL ducklake_expire_snapshots('homer_lake',
+  older_than => CAST(NOW() + INTERVAL 1 DAY AS TIMESTAMPTZ));
+
 -- Merge small files
 CALL ducklake_merge_adjacent_files('homer_lake');
 
