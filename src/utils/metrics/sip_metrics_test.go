@@ -7,7 +7,10 @@
 
 package metrics
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestResolveAgentLabel(t *testing.T) {
 	tests := []struct {
@@ -59,4 +62,57 @@ func TestNewSIPMetricsProcessorAgentLabel(t *testing.T) {
 	if got := p.agentLabelFor("2002", "voice"); got != "2002" {
 		t.Fatalf("default agentLabelFor=%q, want 2002", got)
 	}
+}
+
+// TestResolveAgentLabelCardinality is the regression test for the Prometheus
+// OOM: an attacker sending HEP packets with unique NodeName values would
+// create unbounded time series. The cap in ResolveAgentLabel must prevent
+// labels from exceeding maxAgentLabelLen regardless of input length.
+func TestResolveAgentLabelCardinality(t *testing.T) {
+	longName := strings.Repeat("x", maxAgentLabelLen*10)
+	longID := strings.Repeat("9", maxAgentLabelLen*10)
+
+	t.Run("node_name mode caps NodeName", func(t *testing.T) {
+		got := ResolveAgentLabel("node_name", "2002", longName)
+		if len(got) > maxAgentLabelLen {
+			t.Fatalf("label len=%d, want <= %d", len(got), maxAgentLabelLen)
+		}
+		if got != longName[:maxAgentLabelLen] {
+			t.Fatalf("label truncation wrong: %q", got)
+		}
+	})
+
+	t.Run("node_id mode caps NodeID", func(t *testing.T) {
+		got := ResolveAgentLabel("node_id", longID, "voice")
+		if len(got) > maxAgentLabelLen {
+			t.Fatalf("label len=%d, want <= %d", len(got), maxAgentLabelLen)
+		}
+		if got != longID[:maxAgentLabelLen] {
+			t.Fatalf("label truncation wrong: %q", got)
+		}
+	})
+
+	t.Run("node_name fallback to NodeID caps it", func(t *testing.T) {
+		// NodeName empty → falls back to NodeID; cap still applies.
+		got := ResolveAgentLabel("node_name", longID, "")
+		if len(got) > maxAgentLabelLen {
+			t.Fatalf("fallback label len=%d, want <= %d", len(got), maxAgentLabelLen)
+		}
+	})
+
+	t.Run("normal names are unchanged", func(t *testing.T) {
+		name := "sip-proxy-01"
+		got := ResolveAgentLabel("node_name", "2002", name)
+		if got != name {
+			t.Fatalf("short name changed: %q", got)
+		}
+	})
+
+	t.Run("exactly at cap is unchanged", func(t *testing.T) {
+		exact := strings.Repeat("a", maxAgentLabelLen)
+		got := ResolveAgentLabel("node_name", "2002", exact)
+		if got != exact {
+			t.Fatalf("exact-length label changed: %q", got)
+		}
+	})
 }
