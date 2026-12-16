@@ -417,14 +417,20 @@ func repairCatalog(db maintenancelock.SQL, lakeName, dataPath string) (int, erro
 	if err != nil {
 		return 0, fmt.Errorf("failed to scan catalog files: %w", err)
 	}
+	// Refused means the missing set looks like a wrong data_path (or a whole
+	// table gone), not a few lost files. Must fail the command so scripts do
+	// not treat "refused, nothing removed" as a successful repair (#1160).
+	if scan.Refused {
+		logger.Error("Catalog repair refused, no entry removed",
+			"reason", scan.RefuseReason, "data_path", dataPath,
+			"ghosts", len(scan.Ghosts), "files_checked", scan.FilesChecked)
+		return 0, fmt.Errorf("catalog repair refused, no entry removed: %s (data_path=%s)",
+			scan.RefuseReason, dataPath)
+	}
 	if len(scan.Ghosts) == 0 {
 		return 0, nil
 	}
 	// A removed entry makes its file an orphan for delete_orphaned_files.
-	if scan.Refused {
-		return 0, fmt.Errorf("catalog repair refused, no entry removed: %s (data_path=%s)",
-			scan.RefuseReason, dataPath)
-	}
 
 	removed := 0
 	for _, g := range scan.Ghosts {

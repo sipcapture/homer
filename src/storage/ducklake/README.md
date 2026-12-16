@@ -519,8 +519,9 @@ ATTACH 'ducklake:sqlite:/data/homer/homer_catalog.sqlite' AS homer_lake (DATA_PA
 -- Expire snapshots older than 1 hour
 CALL ducklake_expire_snapshots('homer_lake', older_than => CAST(NOW() - INTERVAL '1 hour' AS TIMESTAMPTZ));
 
--- Expire all but latest
-CALL ducklake_expire_snapshots('homer_lake', older_than => CAST(NOW() AS TIMESTAMPTZ));
+-- Expire all but latest. On a SQLite catalog, plain NOW() can miss snapshots
+-- between local midnight and 00:00 UTC (#1165); give the cutoff a day of slack.
+CALL ducklake_expire_snapshots('homer_lake', older_than => CAST(NOW() + INTERVAL 1 DAY AS TIMESTAMPTZ));
 ```
 
 **2. Merge adjacent files** (combine small Parquet files):

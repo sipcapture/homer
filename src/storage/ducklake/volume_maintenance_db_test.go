@@ -113,7 +113,8 @@ func scheduleColdFiles(t *testing.T, db *sql.DB) {
 		"INSERT INTO homer_lake_cold.main.t VALUES (1)",
 		"INSERT INTO homer_lake_cold.main.t VALUES (2)",
 		"DELETE FROM homer_lake_cold.main.t",
-		"CALL ducklake_expire_snapshots('homer_lake_cold', older_than => NOW())",
+		// Expire-everything cutoff one day ahead; NOW() is wrong after local midnight east of UTC (#1165).
+		"CALL ducklake_expire_snapshots('homer_lake_cold', older_than => NOW() + INTERVAL 1 DAY)",
 	} {
 		if _, err := db.Exec(stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)

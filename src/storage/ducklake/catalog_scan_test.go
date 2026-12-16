@@ -125,7 +125,8 @@ func TestCatalogScansAcceptRealDuckLakeRows(t *testing.T) {
 		`INSERT INTO lake.t VALUES (DATE '2026-09-30', 2)`,
 		`INSERT INTO lake.t VALUES (DATE '2026-09-30', 3)`,
 		`CALL ducklake_merge_adjacent_files('lake', 't', schema => 'main')`,
-		`CALL ducklake_expire_snapshots('lake', older_than => NOW()::TIMESTAMPTZ)`,
+		// Expire-everything cutoff one day ahead; NOW() is wrong after local midnight east of UTC (#1165).
+		`CALL ducklake_expire_snapshots('lake', older_than => (NOW() + INTERVAL 1 DAY)::TIMESTAMPTZ)`,
 	} {
 		rows, err := writer.Query(stmt)
 		if err != nil {

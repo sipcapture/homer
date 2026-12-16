@@ -13,8 +13,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/sipcapture/homer-core/src/config"
+	logger "github.com/sipcapture/homer-core/src/utils/logging"
 )
 
 // OpenSettingsDB opens a DuckDB file or attaches PostgreSQL settings to an
@@ -46,6 +48,36 @@ func OpenSettingsDB(path string, backend ...string) (*sql.DB, error) {
 			return nil, fmt.Errorf("failed to create settings db directory %s: %w", dir, err)
 		}
 	}
+	db, err := sql.Open("duckdb", path)
+	if err != nil {
+		// duckdb-go opens the file inside DriverContext.OpenConnector, so a
+		// WAL replay failure surfaces here (db is nil) rather than on Ping.
+		return recoverUnreplayableSettingsWAL(path, err)
+	}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return recoverUnreplayableSettingsWAL(path, err)
+	}
+	return db, nil
+}
+
+// recoverUnreplayableSettingsWAL quarantines a DuckDB WAL that cannot be
+// replayed (ALTER ADD COLUMN with nextval() defaults) and reopens once.
+// Never deletes the WAL; never retries more than once.
+func recoverUnreplayableSettingsWAL(path string, openErr error) (*sql.DB, error) {
+	walPath := path + ".wal"
+	if openErr == nil || !strings.Contains(openErr.Error(), "Failure while replaying WAL") {
+		return nil, openErr
+	}
+	if _, statErr := os.Stat(walPath); statErr != nil {
+		return nil, openErr
+	}
+	quarantine := path + ".wal.unreplayable-" + time.Now().UTC().Format("20060102T150405Z")
+	if renameErr := os.Rename(walPath, quarantine); renameErr != nil {
+		return nil, fmt.Errorf("settings db open failed (%v); also failed to quarantine WAL %s: %w", openErr, walPath, renameErr)
+	}
+	logger.Warn("settings db: quarantined unreplayable WAL after DuckDB replay failure",
+		"wal", walPath, "quarantine", quarantine, "open_err", openErr.Error())
 	db, err := sql.Open("duckdb", path)
 	if err != nil {
 		return nil, err
@@ -279,6 +311,12 @@ func EnsureSettingsSchema(db *sql.DB) error {
 		return err
 	}
 
+	// Flush DDL out of the WAL. DuckDB cannot replay ALTER ADD COLUMN when
+	// a table default uses nextval(); leaving that DDL in the WAL crashes
+	// the next open after an unclean shutdown.
+	if _, err := db.Exec("CHECKPOINT"); err != nil {
+		return fmt.Errorf("checkpoint settings db after schema migration: %w", err)
+	}
 	return nil
 }
 
