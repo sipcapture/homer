@@ -194,7 +194,7 @@ func New(ingestCfg *config.IngestConfig, storageCfg *config.StorageConfig, promC
 
 	// Initialize SIP metrics processor if Prometheus is enabled
 	if promCfg != nil && promCfg.Enable {
-		w.sipMetrics = metrics.NewSIPMetricsProcessor(promCfg.TargetIP, promCfg.TargetName, promCfg.AgentLabel)
+		w.sipMetrics = metrics.NewSIPMetricsProcessor(promCfg.TargetIP, promCfg.TargetName, promCfg.AgentLabel, promCfg.MaxAgentLabels)
 		logger.Info("Writer: SIP metrics processor initialized", "agent_label", config.NormalizePrometheusAgentLabel(promCfg.AgentLabel))
 	}
 
@@ -509,6 +509,7 @@ func (w *Writer) Reload() error {
 			w.prometheusConfig.TargetIP,
 			w.prometheusConfig.TargetName,
 			w.prometheusConfig.AgentLabel,
+			w.prometheusConfig.MaxAgentLabels,
 		)
 		w.sipMetrics = newProcessor
 		logger.Info("Writer: SIP metrics target mapping reloaded",
@@ -740,11 +741,26 @@ func (w *Writer) handlePacket(msg incomingPacket, wm *workerMetrics, lastProto s
 	return protocol
 }
 
+// metricsPanicLogged is set after the first recovered metrics panic so
+// subsequent recoveries stay at Debug and do not flood Error logs.
+var metricsPanicLogged atomic.Bool
+
 // processSIPMetrics processes SIP-specific metrics for the HEP packet
 func (w *Writer) processSIPMetrics(hepPkt *decoder.HEP) {
 	if w.sipMetrics == nil {
 		return
 	}
+	// Metrics must never interrupt packet processing.
+	defer func() {
+		if r := recover(); r != nil {
+			msg := fmt.Sprintf("Writer: recovered panic in SIP metrics: %v", r)
+			if metricsPanicLogged.CompareAndSwap(false, true) {
+				logger.Error(msg)
+			} else {
+				logger.Debug(msg)
+			}
+		}
+	}()
 
 	nodeID := fmt.Sprintf("%d", hepPkt.NodeID)
 	nodeName := hepPkt.NodeName

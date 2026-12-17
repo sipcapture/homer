@@ -1336,9 +1336,16 @@ type PrometheusConfig struct {
 	//   "node_name" — HEP chunk 0x0013 / heplify -hn (hostname string; falls
 	//                 back to node_id when the name chunk is absent)
 	AgentLabel string `json:"agent_label" mapstructure:"agent_label" default:"node_id"`
+	// MaxAgentLabels caps distinct Prometheus node_id label values kept in
+	// memory. Additional agents map to "other". Values above
+	// MaxAgentLabelsHardCap are clamped.
+	MaxAgentLabels int `json:"max_agent_labels" mapstructure:"max_agent_labels" default:"1000"`
 }
 
 const (
+	// MaxAgentLabelsHardCap is the upper bound for prometheus.max_agent_labels.
+	MaxAgentLabelsHardCap = 100_000
+
 	PrometheusAgentLabelNodeID   = "node_id"
 	PrometheusAgentLabelNodeName = "node_name"
 )
@@ -1892,6 +1899,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("prometheus.port", 9090)
 	v.SetDefault("prometheus.path", "/metrics")
 	v.SetDefault("prometheus.agent_label", "node_id")
+	v.SetDefault("prometheus.max_agent_labels", 1000)
 }
 
 // applyDefaults applies default values for missing fields
@@ -2272,6 +2280,11 @@ func applyDefaults(cfg *Config) {
 		cfg.Prometheus.Path = "/metrics"
 	}
 	cfg.Prometheus.AgentLabel = NormalizePrometheusAgentLabel(cfg.Prometheus.AgentLabel)
+	if cfg.Prometheus.MaxAgentLabels <= 0 {
+		cfg.Prometheus.MaxAgentLabels = 1000
+	} else if cfg.Prometheus.MaxAgentLabels > MaxAgentLabelsHardCap {
+		cfg.Prometheus.MaxAgentLabels = MaxAgentLabelsHardCap
+	}
 }
 
 // SaveExample writes an example configuration file
@@ -2415,11 +2428,12 @@ func SaveExample(path string) error {
 			},
 		},
 		Prometheus: PrometheusConfig{
-			Enable:     false,
-			Host:       "0.0.0.0",
-			Port:       9090,
-			Path:       "/metrics",
-			AgentLabel: "node_id",
+			Enable:         false,
+			Host:           "0.0.0.0",
+			Port:           9090,
+			Path:           "/metrics",
+			AgentLabel:     "node_id",
+			MaxAgentLabels: 1000,
 		},
 	}
 
