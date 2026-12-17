@@ -698,7 +698,7 @@ func transactionSearchChunkable(req *SearchObjectV4) bool {
 
 // Lake top-N execution strategies (mirrors storage.ducklake.search.lake_topn_strategy).
 const (
-	topNStream  = "stream"  // drop ORDER BY, single streaming LIMIT, Go-side sort
+	topNStream  = "stream"  // single-range exact newest-N when narrow; else chunked
 	topNChunked = "chunked" // newest-first time slices with early exit
 	topNFull    = "full"    // single ORDER BY query over the whole range
 )
@@ -743,8 +743,7 @@ func parseTimestampKey(s string) int64 {
 }
 
 // sortRowsByTimestampDescLimit orders rows newest-first and trims to limit.
-// Used to restore ordering after the "stream" strategy drops ORDER BY at the
-// database to keep memory flat.
+// Used after stream (memory-union merge) and event_type=all multi-table merges.
 func sortRowsByTimestampDescLimit(rows []map[string]interface{}, limit int) []map[string]interface{} {
 	sort.SliceStable(rows, func(i, j int) bool {
 		return rowTimestampSortKey(rows[i]) > rowTimestampSortKey(rows[j])
@@ -873,10 +872,10 @@ func (h *SearchHandler) queryTransactionSearchAllEventTypes(ctx context.Context,
 
 // queryTransactionSearch executes a v4 transaction search. fullSQL is the
 // already-validated query for the whole time range. The lake_topn_strategy
-// config selects how a long-range timestamp-DESC top-N is run:
-//   - stream (default): one query over the WHOLE range with ORDER BY dropped
-//     (the DB streams a flat LIMIT and stops after N rows); the rows are
-//     re-sorted newest-first in Go. No time-slicing — fastest, simplest.
+// config selects how a timestamp-DESC top-N is run:
+//   - stream (default): exact newest-N. With lazy/narrow projection this is
+//     one ORDER BY timestamp DESC LIMIT N over uuid+timestamp; without narrow
+//     it falls back to chunked so wide SELECT * rows stay memory-bounded.
 //   - chunked: newest-first 24h time slices, each ORDER BY timestamp DESC, with
 //     early exit; the node further sub-splits each window to 1h for memory.
 //   - full: a single ORDER BY query over the whole range.
@@ -904,6 +903,17 @@ func msToNs(ms int64) int64 {
 	return ms * 1_000_000
 }
 
+// streamSearchOpts decides how the default "stream" strategy runs a top-N
+// search. Narrow (lazy_payload) keeps a single-range ORDER BY Top-N over
+// uuid+timestamp; wide SELECT * falls back to chunked so peak memory stays
+// bounded to one time window (#1173).
+func streamSearchOpts(narrow bool) (opts searchSQLOpts, useChunked bool) {
+	if !narrow {
+		return searchSQLOpts{}, true
+	}
+	return searchSQLOpts{narrowNoHeavy: true}, false
+}
+
 // runTransactionSearch executes the search/sort phase for the configured
 // strategy. When narrow is true the wide blob columns are dropped from the
 // projection (the caller re-attaches them by uuid).
@@ -921,21 +931,26 @@ func (h *SearchHandler) runTransactionSearch(ctx context.Context, fullSQL string
 		return h.flightService.QueryWithRange(ctx, sql, msToNs(req.Timestamp.From), msToNs(req.Timestamp.To))
 	}
 
-	// stream: a single query over the whole range, ORDER BY dropped, re-sorted
-	// in Go. No chunking.
+	// stream: exact newest-N. Narrow → single ORDER BY query; wide → chunked.
 	if strategy == topNStream {
-		limit := effectiveSearchLimit(req.Param.Limit)
-		streamSQL, err := buildSearchSQLV4WithOpts(h.flightService.LakeName(), req, virtualRules, searchSQLOpts{noOrderBy: true, narrowNoHeavy: narrow})
-		if err != nil {
-			return nil, err
+		opts, useChunked := streamSearchOpts(narrow)
+		if useChunked {
+			strategy = topNChunked
+		} else {
+			limit := effectiveSearchLimit(req.Param.Limit)
+			streamSQL, err := buildSearchSQLV4WithOpts(h.flightService.LakeName(), req, virtualRules, opts)
+			if err != nil {
+				return nil, err
+			}
+			logger.Info("V4TransactionsSearch: stream execution (single query)", "limit", limit,
+				"narrow", narrow, "from", req.Timestamp.From, "to", req.Timestamp.To)
+			rows, err := h.flightService.QueryWithRange(ctx, streamSQL, msToNs(req.Timestamp.From), msToNs(req.Timestamp.To))
+			if err != nil {
+				return nil, err
+			}
+			// Re-sort covers memory-union rows that may arrive out of order.
+			return sortRowsByTimestampDescLimit(rows, limit), nil
 		}
-		logger.Info("V4TransactionsSearch: stream execution (single query)", "limit", limit,
-			"narrow", narrow, "from", req.Timestamp.From, "to", req.Timestamp.To)
-		rows, err := h.flightService.QueryWithRange(ctx, streamSQL, msToNs(req.Timestamp.From), msToNs(req.Timestamp.To))
-		if err != nil {
-			return nil, err
-		}
-		return sortRowsByTimestampDescLimit(rows, limit), nil
 	}
 
 	// chunked: newest-first time slices with early exit. Each window keeps
@@ -3024,17 +3039,12 @@ func (h *SearchHandler) loadVirtualRulesForReq(ctx context.Context, req *SearchO
 	return rules
 }
 
-// searchSQLOpts tweaks SQL generation for chunked search execution.
+// searchSQLOpts tweaks SQL generation for chunked / narrow search execution.
 type searchSQLOpts struct {
 	// toExclusive renders the upper time bound as "<" instead of "<=" so
 	// interior slices of a chunked search neither lose nor duplicate rows
 	// on chunk boundaries (timestamps can carry sub-millisecond precision).
 	toExclusive bool
-	// noOrderBy omits the ORDER BY clause so DuckDB executes a plain streaming
-	// LIMIT (stops after N rows, flat memory) instead of a Top-N over the whole
-	// range. The caller is expected to re-sort the rows in Go. Only honored for
-	// the default timestamp-DESC ordering (custom order_by still emits ORDER BY).
-	noOrderBy bool
 	// narrowNoHeavy replaces a default "SELECT *" with uuid+timestamp only for
 	// the filter/sort/LIMIT phase. Full rows are loaded afterwards by uuid
 	// (see hydrateHeavyColumns). Ignored when a custom select is supplied.
@@ -3268,9 +3278,7 @@ func buildSearchSQLV4WithOpts(lakeName string, req *SearchObjectV4, virtualRules
 			return "", fmt.Errorf("invalid order_by: %w", err)
 		}
 		sql += " ORDER BY " + strings.TrimSpace(req.Param.OrderBy)
-	} else if !opts.noOrderBy {
-		// noOrderBy drops the default timestamp-DESC sort so the query streams
-		// (the caller re-sorts in Go). A custom order_by is always honored.
+	} else {
 		sql += " ORDER BY timestamp DESC"
 	}
 

@@ -423,10 +423,10 @@ type CoordinatorConfig struct {
 	// before it is exhausted (TTL via expires_at still applies). Default 3, min 1, max 1000.
 	TransactionViewMaxOpens int `json:"transaction_view_max_opens" mapstructure:"transaction_view_max_opens" default:"3"`
 
-	// LakeTopNStrategy selects how long-range timestamp-DESC top-N transaction
-	// searches run: "stream" (default — newest-first time slices without ORDER BY,
-	// re-sorted in Go, lowest memory), "chunked" (newest-first time slices with
-	// per-window ORDER BY) or "full" (single ORDER BY over the whole range).
+	// LakeTopNStrategy selects how timestamp-DESC top-N transaction searches
+	// run: "stream" (default — exact newest-N via narrow ORDER BY Top-N, or
+	// chunked when lazy_payload is off), "chunked" (newest-first time slices
+	// with per-window ORDER BY) or "full" (single ORDER BY over the whole range).
 	// Auto-populated from storage.ducklake.search.lake_topn_strategy at startup.
 	LakeTopNStrategy string `json:"lake_topn_strategy" mapstructure:"lake_topn_strategy" default:"stream"`
 
@@ -798,20 +798,19 @@ type DuckLakeConfig struct {
 
 // SearchConfig tunes how the read/query path executes long-range searches.
 type SearchConfig struct {
-	// LakeTopNStrategy selects how a long-range `ORDER BY timestamp DESC LIMIT N`
-	// lake query is executed (it only applies when the split planner already
-	// decided the query is a timestamp-DESC top-N over a range wider than one
-	// hour):
-	//   "stream" (default) — drop the ORDER BY and use a plain streaming LIMIT
-	//        so DuckDB stops after N rows and memory stays flat (the lowest-memory,
-	//        fastest option), then re-sort the N rows newest-first in Go before
-	//        returning. Caveat: the N rows are an arbitrary scan-order sample of
-	//        the range, so they are ordered correctly but not guaranteed to be the
-	//        globally newest N. Use "chunked" when exact newest-N is required.
+	// LakeTopNStrategy selects how a timestamp-DESC top-N lake query is
+	// executed. On the coordinator transaction search path (V4TransactionsSearch)
+	// it applies to every such top-N; on the node, split_lake_and_mem:stream
+	// still only kicks in for unfiltered ranges wider than one hour:
+	//   "stream" (default) — exact newest-N. With lazy_payload (default) the
+	//        coordinator runs one ORDER BY timestamp DESC LIMIT N over the
+	//        narrow uuid+timestamp projection (cheap Top-N). When lazy_payload
+	//        is off, stream falls back to chunked so wide SELECT * rows stay
+	//        memory-bounded. Node split_lake_and_mem:stream is a separate path
+	//        (unfiltered long ranges only) and is unchanged.
 	//   "chunked" — scan descending time windows (LakeChunkSec wide), newest
 	//        first, stopping once N rows are gathered. Exact newest-first result
-	//        while bounding peak memory to one window. Avoids the OOM the
-	//        whole-range scan hits on wide SIP rows.
+	//        while bounding peak memory to one window.
 	//   "full"    — original single ORDER BY scan over the whole range (can OOM
 	//        on wide data under a small memory_limit).
 	LakeTopNStrategy string `json:"lake_topn_strategy" mapstructure:"lake_topn_strategy" default:"stream"`
