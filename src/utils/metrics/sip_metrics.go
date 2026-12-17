@@ -214,6 +214,11 @@ type SIPMetricsProcessor struct {
 
 const defaultCacheSize = 60 * 1024 * 1024
 
+// maxAgentLabelLen caps the Prometheus node_id label value. HEP senders
+// control NodeName (chunk 0x0013); without a cap, attackers can create
+// unbounded time series by sending unique names → OOM.
+const maxAgentLabelLen = 64
+
 const (
 	AgentLabelNodeID   = "node_id"
 	AgentLabelNodeName = "node_name"
@@ -222,16 +227,27 @@ const (
 // ResolveAgentLabel picks the Prometheus node_id label value.
 // mode "node_name" prefers the HEP NodeName (hostname); otherwise NodeID.
 // Empty nodeName falls back to nodeID so RTCP/SIP stay consistent.
+// The returned value is capped at maxAgentLabelLen to prevent cardinality
+// explosion: HEP senders control NodeName and could send unbounded unique
+// strings, creating unlimited Prometheus time series and exhausting memory.
 func ResolveAgentLabel(mode, nodeID, nodeName string) string {
+	var label string
 	if strings.EqualFold(strings.TrimSpace(mode), AgentLabelNodeName) {
 		if name := strings.TrimSpace(nodeName); name != "" {
-			return name
+			label = name
 		}
 	}
-	if id := strings.TrimSpace(nodeID); id != "" {
-		return id
+	if label == "" {
+		if id := strings.TrimSpace(nodeID); id != "" {
+			label = id
+		} else {
+			label = strings.TrimSpace(nodeName)
+		}
 	}
-	return strings.TrimSpace(nodeName)
+	if len(label) > maxAgentLabelLen {
+		label = label[:maxAgentLabelLen]
+	}
+	return label
 }
 
 // NewSIPMetricsProcessor creates a new SIP metrics processor.
