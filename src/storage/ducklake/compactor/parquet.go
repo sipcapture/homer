@@ -372,16 +372,14 @@ func maxRowGroupBytes(path string) (int64, error) {
 // parquet file at outPath, copying one row group at a time so peak memory is
 // bounded by the largest single row group rather than the whole partition.
 //
-// The output schema is the column-name union of every source file (missing
-// columns written as null), so a partition that spans a writer schema change
-// — e.g. hep_proto_1_call before/after isup_body — still merges. Compression
-// codec is taken from the first source file so DuckLake/DuckDB read the result
-// identically to native files.
+// The output schema combines the input columns by name. A positive isupBodyID
+// also includes the catalog's isup_body field when every input predates it.
+// Missing values are written as NULL. The first file sets the compression codec.
 //
 // Panics from the Arrow stack (schema mismatches used to panic inside
 // array.NewTable) are recovered so the caller gets an error and any partial
 // outPath is removed — an aborted merge must not leave footer-less debris.
-func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string) (mr mergeResult, err error) {
+func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string, isupBodyID int32) (mr mergeResult, err error) {
 	if len(srcPaths) == 0 {
 		return mergeResult{}, fmt.Errorf("mergeParquetFiles: no source files")
 	}
@@ -444,6 +442,19 @@ func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string) (
 	unified, err := unifyArrowSchemas(arrowSchemas)
 	if err != nil {
 		return mergeResult{}, err
+	}
+	// A batch can consist entirely of pre-migration files even when the
+	// partition also contains newer ones. DuckLake requires the column on
+	// each output. projectTableToSchema supplies NULLs for the absent field.
+	if isupBodyID > 0 && !unified.HasField("isup_body") {
+		fields := append(unified.Fields(), arrow.Field{
+			Name: "isup_body", Type: arrow.BinaryTypes.Binary, Nullable: true,
+			Metadata: arrow.MetadataFrom(map[string]string{
+				"PARQUET:field_id": fmt.Sprint(isupBodyID),
+			}),
+		})
+		md := unified.Metadata()
+		unified = arrow.NewSchema(fields, &md)
 	}
 	outSchema, jsonCols, err := jsonAnnotatedSchema(unified, jsonNames)
 	if err != nil {
