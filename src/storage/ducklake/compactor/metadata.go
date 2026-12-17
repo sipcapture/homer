@@ -43,9 +43,10 @@ type partitionKey struct {
 
 // tableMeta is the metadata needed to plan and register one table's compaction.
 type tableMeta struct {
-	tableID   int64
-	tablePath string
-	partition partitionKey
+	tableID    int64
+	tablePath  string
+	partition  partitionKey
+	isupBodyID int32 // zero when the SIP schema migration does not apply
 }
 
 // sourceFile is one active parquet file of a table within a single partition.
@@ -86,6 +87,21 @@ func readTableMeta(ctx context.Context, db *sql.DB, lakeName, tableName string) 
 		return m, false, err
 	}
 	m.partition = pk
+	// Look up the actual column ID: it differs between SIP profiles. Only
+	// synthesize the nullable BLOB from HOMER's additive SIP-I migration.
+	// Keep strict registration for any other schema drift.
+	switch tableName {
+	case "hep_proto_1_call", "hep_proto_1_default", "hep_proto_1_registration", "hep_proto_1_siprec":
+		err = db.QueryRowContext(ctx, fmt.Sprintf(
+			`SELECT column_id FROM %s.ducklake_column
+			  WHERE table_id = ? AND end_snapshot IS NULL AND parent_column IS NULL
+			    AND column_name = 'isup_body' AND lower(column_type) = 'blob'
+			    AND nulls_allowed AND initial_default IS NULL`, md), m.tableID).
+			Scan(&m.isupBodyID)
+		if err != nil && err != sql.ErrNoRows {
+			return m, false, fmt.Errorf("read isup_body metadata for %q: %w", tableName, err)
+		}
+	}
 	return m, true, nil
 }
 

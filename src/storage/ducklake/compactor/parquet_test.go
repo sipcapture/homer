@@ -88,7 +88,7 @@ func TestMergeRealHomerParquet(t *testing.T) {
 	}
 
 	out := filepath.Join(t.TempDir(), "merged.parquet")
-	mr, err := mergeParquetFiles(context.Background(), srcs, out)
+	mr, err := mergeParquetFiles(context.Background(), srcs, out, 0)
 	if err != nil {
 		t.Fatalf("merge real parquet: %v", err)
 	}
@@ -116,7 +116,7 @@ func TestMergeParquetFiles(t *testing.T) {
 	writeTestParquet(t, a, []int64{0, 1, 2}, []string{"x", "y", "z"})
 	writeTestParquet(t, b, []int64{3, 4}, []string{"p", "q"})
 
-	mr, err := mergeParquetFiles(context.Background(), []string{a, b}, out)
+	mr, err := mergeParquetFiles(context.Background(), []string{a, b}, out, 0)
 	if err != nil {
 		t.Fatalf("mergeParquetFiles: %v", err)
 	}
@@ -231,7 +231,7 @@ func TestMergeParquetFilesSchemaEvolution(t *testing.T) {
 		{newPath, oldPath},
 	} {
 		out = filepath.Join(dir, "out-"+filepath.Base(srcs[0])+".parquet")
-		mr, err := mergeParquetFiles(context.Background(), srcs, out)
+		mr, err := mergeParquetFiles(context.Background(), srcs, out, 19)
 		if err != nil {
 			t.Fatalf("merge %v: %v", srcs, err)
 		}
@@ -265,6 +265,53 @@ func TestMergeParquetFilesSchemaEvolution(t *testing.T) {
 	}
 }
 
+func TestMergeLegacyOnlySIPBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		id   int32
+	}{{"unmigrated", 0}, {"default", 16}, {"call", 19}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			src, out := filepath.Join(dir, "old.parquet"), filepath.Join(dir, "out.parquet")
+			writeCallLikeParquet(t, src, false, []int64{7, 7}, []string{"{}", "{}"}, nil)
+			if _, err := mergeParquetFiles(context.Background(), []string{src}, out, tc.id); err != nil {
+				t.Fatal(err)
+			}
+			r, err := file.OpenParquetFile(out, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			sc := r.MetaData().Schema
+			if r.NumRows() != 2 {
+				t.Fatalf("got %d rows, want both duplicates", r.NumRows())
+			}
+			if tc.id == 0 {
+				if sc.NumColumns() != 2 {
+					t.Fatal("added a column to an unmigrated table")
+				}
+				return
+			}
+			if sc.NumColumns() != 3 || sc.Column(2).Name() != "isup_body" ||
+				sc.Column(2).SchemaNode().FieldID() != tc.id || sc.Column(2).PhysicalType() != parquet.Types.ByteArray {
+				t.Fatalf("incorrect isup_body schema: %v", sc)
+			}
+			reader, err := pqarrow.NewFileReader(r, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tbl, err := reader.ReadTable(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tbl.Release()
+			if tbl.Column(2).NullN() != 2 {
+				t.Fatal("expected NULL, not empty byte strings")
+			}
+		})
+	}
+}
+
 func TestMergeParquetFilesCleansPartialOutputOnError(t *testing.T) {
 	dir := t.TempDir()
 	a := filepath.Join(dir, "a.parquet")
@@ -272,7 +319,7 @@ func TestMergeParquetFilesCleansPartialOutputOnError(t *testing.T) {
 	missing := filepath.Join(dir, "missing.parquet")
 	out := filepath.Join(dir, "out.parquet")
 
-	_, err := mergeParquetFiles(context.Background(), []string{a, missing}, out)
+	_, err := mergeParquetFiles(context.Background(), []string{a, missing}, out, 0)
 	if err == nil {
 		t.Fatal("expected error for missing source")
 	}

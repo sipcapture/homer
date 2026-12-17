@@ -169,6 +169,74 @@ func (f *lakeFixture) options() Options {
 	}
 }
 
+// TestNativeCompactionISUPAcrossBatches registers two outputs in one swap.
+// The first batch contains only files written before isup_body was added,
+// so the union of input schemas for that batch omits the column.
+func TestNativeCompactionISUPAcrossBatches(t *testing.T) {
+	f := newLakeFixture(t)
+	ctx := context.Background()
+	const table = "hep_proto_1_call"
+	f.mustExec(t, `CREATE TABLE lake.hep_proto_1_call (d DATE, id BIGINT, payload VARCHAR)`)
+	f.mustExec(t, `ALTER TABLE lake.hep_proto_1_call SET PARTITIONED BY (d)`)
+	for i := 0; i < 2; i++ {
+		f.mustExec(t, `INSERT INTO lake.hep_proto_1_call VALUES (DATE '2026-01-05', 1, 'legacy')`)
+	}
+	f.mustExec(t, `ALTER TABLE lake.hep_proto_1_call ADD COLUMN isup_body BLOB`)
+	for i := 0; i < 2; i++ {
+		f.mustExec(t, `INSERT INTO lake.hep_proto_1_call VALUES
+			(DATE '2026-01-05', 2, 'new', from_hex('00FFDEAD00')),
+			(DATE '2026-01-05', 3, 'empty', ''::BLOB)`)
+	}
+	f.mustExec(t, `CREATE TEMP TABLE expected AS SELECT * FROM lake.hep_proto_1_call`)
+	meta, ok, err := readTableMeta(ctx, f.db, f.lake, table)
+	if err != nil || !ok {
+		t.Fatalf("table metadata: found=%v err=%v", ok, err)
+	}
+	groups, err := activeFilesByPartition(ctx, f.db, f.lake, meta.tableID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := groups["2026-01-05"]
+	if len(files) != 4 {
+		t.Fatalf("want two old and two new files, got %d", len(files))
+	}
+	res, err := compactPartition(ctx, f.options(), meta, table, "2026-01-05", files, [][]int{{0, 1}, {2, 3}})
+	if err != nil || res.filesCreated != 2 {
+		t.Fatalf("swap: result=%+v err=%v", res, err)
+	}
+	f.assertCatalogHealthy(t)
+	if got := f.activeFiles(t); got != 2 {
+		t.Fatalf("active files after swap = %d, want 2", got)
+	}
+
+	var diff int
+	err = f.db.QueryRow(`SELECT count(*) FROM (
+		(SELECT * FROM expected EXCEPT ALL SELECT * FROM lake.hep_proto_1_call)
+		UNION ALL
+		(SELECT * FROM lake.hep_proto_1_call EXCEPT ALL SELECT * FROM expected)
+	)`).Scan(&diff)
+	if err != nil || diff != 0 {
+		t.Fatalf("row differences=%d err=%v", diff, err)
+	}
+}
+
+// A non-NULL initial default gives legacy rows a value that NULL padding
+// would silently discard.
+func TestISUPNonNullDefaultDisablesPadding(t *testing.T) {
+	f := newLakeFixture(t)
+	f.mustExec(t, `CREATE TABLE lake.hep_proto_1_default (d DATE, id BIGINT)`)
+	f.mustExec(t, `ALTER TABLE lake.hep_proto_1_default SET PARTITIONED BY (d)`)
+	f.mustExec(t, `INSERT INTO lake.hep_proto_1_default VALUES (DATE '2026-01-05', 1)`)
+	f.mustExec(t, `ALTER TABLE lake.hep_proto_1_default ADD COLUMN isup_body BLOB DEFAULT 'legacy'`)
+	meta, ok, err := readTableMeta(context.Background(), f.db, f.lake, "hep_proto_1_default")
+	if err != nil || !ok {
+		t.Fatalf("table metadata: found=%v err=%v", ok, err)
+	}
+	if meta.isupBodyID != 0 {
+		t.Fatal("enabled NULL padding for a column with a non-NULL initial default")
+	}
+}
+
 // TestNativeCompactionPreservesDataAndCatalog is the regression test for the
 // failure that destroyed catalogs: after a native cycle the data must be
 // byte-identical, the catalog must stay queryable, and the writer must be able to
