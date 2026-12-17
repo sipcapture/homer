@@ -684,10 +684,10 @@ func (s *UserService) writeOAuthIdentity(ctx context.Context, id int64, issuer, 
 	if (issuer == "") != (subject == "") {
 		return fmt.Errorf("oauth issuer and subject must both be set or both be empty")
 	}
-	if err := validateOAuthIdentityPart(issuer); err != nil {
+	if err := validateOAuthIdentityPart(issuer, false); err != nil {
 		return err
 	}
-	if err := validateOAuthIdentityPart(subject); err != nil {
+	if err := validateOAuthIdentityPart(subject, true); err != nil {
 		return err
 	}
 
@@ -721,24 +721,18 @@ func (s *UserService) writeOAuthIdentity(ctx context.Context, id int64, issuer, 
 	}
 	defer s.accounts.reset()
 
-	var query string
-	if issuer == "" {
-		query = fmt.Sprintf(
-			`UPDATE users SET oauth_issuer = NULL, oauth_subject = NULL, updated_at = current_timestamp%s WHERE id = %d RETURNING id`,
-			epoch, id,
-		)
-	} else {
-		query = fmt.Sprintf(
-			`UPDATE users SET oauth_issuer = '%s', oauth_subject = '%s', updated_at = current_timestamp%s WHERE id = %d RETURNING id`,
-			issuer, subject, epoch, id,
-		)
-	}
+	// Bind the subject verbatim, including backslashes in domain-qualified
+	// identifiers. Clearing the pair must store SQL NULLs.
+	query := `UPDATE users
+		SET oauth_issuer = NULLIF($1, ''), oauth_subject = NULLIF($2, ''),
+		    updated_at = current_timestamp` + epoch + `
+		WHERE id = $3 RETURNING id`
 	queryRow := s.db.QueryRowContext
 	if isPostgresSettings(s.db) {
 		queryRow = postgresQueryRow(s.db)
 	}
 	var updatedID int64
-	if err := queryRow(ctx, query).Scan(&updatedID); err != nil {
+	if err := queryRow(ctx, query, issuer, subject, id).Scan(&updatedID); err != nil {
 		if err == sql.ErrNoRows {
 			return fmt.Errorf("user not found")
 		}
@@ -747,7 +741,7 @@ func (s *UserService) writeOAuthIdentity(ctx context.Context, id int64, issuer, 
 	return nil
 }
 
-func validateOAuthIdentityPart(s string) error {
+func validateOAuthIdentityPart(s string, allowBackslash bool) error {
 	if s == "" {
 		return nil
 	}
@@ -755,7 +749,7 @@ func validateOAuthIdentityPart(s string) error {
 		return fmt.Errorf("oauth issuer or subject is too long")
 	}
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f || r == '\'' || r == '\\' {
+		if r < 0x20 || r == 0x7f || r == '\'' || (!allowBackslash && r == '\\') {
 			return fmt.Errorf("oauth issuer or subject contains unsupported characters")
 		}
 	}

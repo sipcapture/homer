@@ -6,6 +6,7 @@ package services
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -185,5 +186,62 @@ func TestAuthenticate_AcceptsSipcaptureDefaultHash(t *testing.T) {
 	u, err := svc.Authenticate(ctx, "admin", "sipcapture")
 	if err != nil || u == nil {
 		t.Fatalf("sipcapture default hash should authenticate so the UI can force a change: err=%v", err)
+	}
+}
+
+func TestOAuthSubjectBackslash(t *testing.T) {
+	testOAuthSubjectBackslash(t, openDuckDBSettingsForTest(t))
+}
+
+func TestPostgresOAuthSubjectBackslash(t *testing.T) {
+	testOAuthSubjectBackslash(t, openPostgresSettingsForTest(t))
+}
+
+func testOAuthSubjectBackslash(t *testing.T, db *sql.DB) {
+	ctx := context.Background()
+	users := NewUserService(db)
+	create := func(name string) int64 {
+		t.Helper()
+		id, err := users.CreateUser(ctx, name, "test-password-739", name+"@example.test", name, false, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	alice, bob := create("alice"), create("bob")
+	const issuer = "https://idp.example.test"
+	const subject = "DOMAIN\\alice"
+	if err := users.BindOAuthIdentity(ctx, alice, issuer, subject); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	u, err := users.GetUserByOAuth(ctx, issuer, subject)
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	if u.ID != alice || u.OAuthIssuer != issuer || u.OAuthSubject != subject {
+		t.Fatalf("unexpected binding: user %d, issuer %q, subject %q", u.ID, u.OAuthIssuer, u.OAuthSubject)
+	}
+	if err := users.BindOAuthIdentity(ctx, bob, issuer, subject); err != ErrOAuthIdentityTaken {
+		t.Fatalf("duplicate link: got %v, want %v", err, ErrOAuthIdentityTaken)
+	}
+	if err := users.BindOAuthIdentity(ctx, alice, issuer, "DOMAIN\\other"); err != ErrOAuthIdentityAlreadySet {
+		t.Fatalf("replace on sign-in: got %v, want %v", err, ErrOAuthIdentityAlreadySet)
+	}
+	if err := users.SetOAuthIdentity(ctx, bob, issuer+"\\path", subject); err == nil {
+		t.Fatal("accepted a backslash in the issuer")
+	}
+	for _, invalid := range []string{"a'b", "a\nb", "a\x7fb", strings.Repeat("a", 1001)} {
+		if err := users.SetOAuthIdentity(ctx, bob, issuer, invalid); err == nil {
+			t.Fatalf("accepted invalid subject %q", invalid)
+		}
+	}
+	if err := users.SetOAuthIdentity(ctx, alice, "", ""); err != nil {
+		t.Fatalf("unlink: %v", err)
+	}
+	var cleared bool
+	if err := db.QueryRowContext(ctx,
+		"SELECT oauth_issuer IS NULL AND oauth_subject IS NULL FROM users WHERE id = ?", alice,
+	).Scan(&cleared); err != nil || !cleared {
+		t.Fatalf("expected NULL link after unlink, got cleared=%t, err=%v", cleared, err)
 	}
 }
