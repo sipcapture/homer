@@ -167,14 +167,17 @@ active: the lake sub-query still has to feed DuckDB's Top-N operator from a
 full-range scan, and for payload-heavy SIP rows the operator buffers more than a
 small `memory_limit` allows.
 
-`storage.ducklake.search.lake_topn_strategy` controls how that lake sub-query is
-executed (it only applies to timestamp-DESC top-N queries over a range wider than
-one hour):
+`storage.ducklake.search.lake_topn_strategy` controls how that lake top-N is
+executed. The **coordinator** (`V4TransactionsSearch`, the UI transactions
+table) honours it for every timestamp-DESC top-N. The **node**
+`split_lake_and_mem:stream|chunked|full` path is separate: it only applies to
+**unfiltered** ranges wider than one hour (filtered searches keep a single
+`ORDER BY … LIMIT` at the node).
 
 | Strategy  | Memory | Ordering | Notes |
 |-----------|--------|----------|-------|
-| `stream` (default) | minimal | newest-first (Go-sorted), **sample** | Drops `ORDER BY` so DuckDB stops after N rows (flat memory, fastest), then Homer re-sorts the N rows newest-first in Go before returning. The N rows are an arbitrary scan-order sample of the range, so they are correctly ordered but not guaranteed to be the globally newest N. |
-| `chunked` | bounded to one window | newest-first, **exact** | Scans descending time windows (`lake_chunk_sec` wide), newest first, stops once N rows are collected. Use when exact newest-N is required. |
+| `stream` (default) | minimal (narrow) / one window (wide) | newest-first, **exact** | Exact newest-N: with `lazy_payload` (default) a single narrow (`uuid, timestamp`) Top-N with `ORDER BY`; falls back to chunked when `lazy_payload` is off. |
+| `chunked` | bounded to one window | newest-first, **exact** | Scans descending time windows (`lake_chunk_sec` wide), newest first, stops once N rows are collected. |
 | `full`    | unbounded | newest-first, exact | Original single ORDER BY scan over the whole range — can OOM on wide data. |
 
 ```jsonc
@@ -189,40 +192,34 @@ one hour):
 }
 ```
 
-The chosen strategy is reflected in the execution-plan log line
+The node execution-plan log line reflects its own split path
 (`mode=split_lake_and_mem:chunked|stream|full`, plus `lake_chunks` for chunked).
+The strategy is also propagated to `coordinator.lake_topn_strategy` from
+`storage.ducklake.search.lake_topn_strategy` at startup for
+`V4TransactionsSearch`.
 
-The **coordinator transaction search** (`V4TransactionsSearch`, the path the UI
-uses for the transactions table) honours the same strategy — it is propagated to
-`coordinator.lake_topn_strategy` from `storage.ducklake.search.lake_topn_strategy`
-at startup.
+Coordinator behaviour:
 
-Both `stream` and `chunked` execute the range as **newest-first 24h time slices
-with early exit**, because a single `SELECT *` over 30 days of wide SIP rows
-OOMs at the node regardless of `LIMIT` — the parallel Parquet decompression
-alone exceeds a ~2 GB `memory_limit`, so capping the per-window scan breadth is
-what actually prevents the OOM (dropping `ORDER BY` is not enough on its own).
-They differ only in how each window is read:
-
-- `stream` (default) — **one query over the whole range** with `ORDER BY`
-  dropped, so DuckDB streams a flat `LIMIT` and stops after N rows; the rows are
-  re-sorted newest-first in Go. No time-slicing — simplest and fastest. Log:
-  `V4TransactionsSearch: stream execution (single query)`.
+- `stream` (default) — **exact newest-N**. With `lazy_payload` (default true)
+  phase 1 is `SELECT uuid, timestamp … ORDER BY timestamp DESC LIMIT N` over
+  the whole range (narrow Top-N is cheap). When `lazy_payload` is off, stream
+  falls back to the chunked path below so wide `SELECT *` rows stay
+  memory-bounded. Log: `V4TransactionsSearch: stream execution (single query)`.
 - `chunked` — newest-first 24h windows (`coordinator.lake_chunk_sec`, default
   86400) with early exit; each window keeps `ORDER BY timestamp DESC`, so the
-  node sub-splits it into 1h inner windows (`storage.ducklake.search.lake_chunk_sec`,
-  default 3600) for memory safety. Originally added for sipcapture/homer#785.
-  Log: `strategy=chunked`.
+  node sub-splits unfiltered windows into 1h inner slices
+  (`storage.ducklake.search.lake_chunk_sec`, default 3600) for memory safety.
+  Originally added for sipcapture/homer#785. Log: `strategy=chunked`.
 - `full` — a single `ORDER BY` query over the whole range (can OOM).
 
 Note: a single unfiltered `SELECT *` over very long ranges can still pressure
-memory at the node even with a flat `LIMIT` (parallel Parquet decompression of
-wide rows). If `stream` OOMs on your data, switch to `chunked`.
+memory at the node (parallel Parquet decompression of wide rows). Prefer
+keeping `lazy_payload` on; if you must disable it, use `chunked`.
 
 **Filtered searches are never node-sub-sliced.** When the query carries a
-predicate beyond the timestamp range (e.g. `session_id LIKE '%…%'`), the node
-runs each window as a single efficient scan instead of slicing it into 1h
-windows. Such queries return few rows (no memory risk), and slicing a
+predicate beyond the timestamp range (e.g. `from_user` / `session_id LIKE '%…%'`),
+the node runs each window as a single efficient scan instead of slicing it into
+1h windows. Such queries return few rows (no memory risk), and slicing a
 non-prunable full-scan filter into many tiny per-window scans multiplies the
 catalog/Parquet open overhead and serialises them — which previously timed out.
 

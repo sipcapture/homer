@@ -1,9 +1,60 @@
 package handlers
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestStreamSearchOpts(t *testing.T) {
+	opts, useChunked := streamSearchOpts(true)
+	if useChunked {
+		t.Fatal("narrow stream should keep a single-range query, not chunked")
+	}
+	if !opts.narrowNoHeavy {
+		t.Fatal("narrow stream should set narrowNoHeavy")
+	}
+
+	opts, useChunked = streamSearchOpts(false)
+	if !useChunked {
+		t.Fatal("wide stream should fall back to chunked")
+	}
+	if opts.narrowNoHeavy {
+		t.Fatal("wide chunked fallback should not force narrowNoHeavy in opts")
+	}
+}
+
+func TestStreamNarrowSQLKeepsOrderByAndLimit(t *testing.T) {
+	// Deep-link shape from #1173: from_user + minutes window + limit=20.
+	req := &SearchObjectV4{}
+	req.Filter.ProtoType = 1
+	req.Filter.EventType = "call"
+	req.Filter.FromUser = "2501066010018"
+	req.Timestamp.From = 1_700_000_000_000
+	req.Timestamp.To = 1_700_001_200_000 // 20 minutes
+	req.Param.Limit = 20
+
+	opts, useChunked := streamSearchOpts(true)
+	if useChunked {
+		t.Fatal("expected narrow stream path")
+	}
+	sql, err := buildSearchSQLV4WithOpts("homer_lake", req, nil, opts)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if !strings.Contains(sql, "ORDER BY timestamp DESC") {
+		t.Errorf("narrow stream SQL must keep ORDER BY: %s", sql)
+	}
+	if !strings.Contains(sql, "LIMIT 20") {
+		t.Errorf("narrow stream SQL must keep LIMIT 20: %s", sql)
+	}
+	if !strings.Contains(sql, "SELECT "+narrowProjectionExpr+" FROM") {
+		t.Errorf("narrow stream SQL must project uuid, timestamp: %s", sql)
+	}
+	if !strings.Contains(sql, "caller") {
+		t.Errorf("from_user filter should land on caller: %s", sql)
+	}
+}
 
 func TestSearchHandlerLakeTopNStrategy(t *testing.T) {
 	cases := map[string]string{
