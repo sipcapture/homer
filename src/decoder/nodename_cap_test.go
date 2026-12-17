@@ -8,23 +8,19 @@ import (
 	"encoding/binary"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // buildHEP3NodeNamePacket constructs a minimal valid HEPv3 wire packet
-// containing only a NodeName chunk. Used to test length-capping behaviour.
+// containing only a NodeName chunk.
 func buildHEP3NodeNamePacket(nodeName string) []byte {
-	// HEPv3 layout:
-	//   4 bytes magic "HEP3"
-	//   2 bytes total length  (big-endian)
-	//   per-chunk: 2 vendor | 2 type | 2 chunkLen | body
 	chunkBody := []byte(nodeName)
-	chunkLen := 6 + len(chunkBody) // 6-byte chunk header + body
-	totalLen := 6 + chunkLen       // 6-byte packet header + one chunk
+	chunkLen := 6 + len(chunkBody)
+	totalLen := 6 + chunkLen
 
 	pkt := make([]byte, totalLen)
 	copy(pkt[0:4], "HEP3")
 	binary.BigEndian.PutUint16(pkt[4:6], uint16(totalLen))
-	// vendor = 0x0000, chunkType = NodeName (19 = 0x0013)
 	binary.BigEndian.PutUint16(pkt[6:8], 0x0000)
 	binary.BigEndian.PutUint16(pkt[8:10], 0x0013)
 	binary.BigEndian.PutUint16(pkt[10:12], uint16(chunkLen))
@@ -32,13 +28,8 @@ func buildHEP3NodeNamePacket(nodeName string) []byte {
 	return pkt
 }
 
-// TestNodeNameTruncatedAtMaxLen verifies that a HEPv3 packet with a NodeName
-// longer than maxNodeNameLen is accepted but the field is capped.
-// This is the regression test for the Prometheus cardinality OOM:
-// an attacker sending unique NodeNames would otherwise create unbounded
-// Prometheus time series, draining memory until the process crashes.
 func TestNodeNameTruncatedAtMaxLen(t *testing.T) {
-	long := strings.Repeat("x", maxNodeNameLen*4) // 4× the cap
+	long := strings.Repeat("x", maxNodeNameLen*4)
 	pkt := buildHEP3NodeNamePacket(long)
 
 	hep, err := allFormats.Decode(pkt)
@@ -55,7 +46,25 @@ func TestNodeNameTruncatedAtMaxLen(t *testing.T) {
 	}
 }
 
-// TestNodeNameExactlyAtCapIsUnchanged verifies a name right at the limit passes through intact.
+func TestNodeNameTruncationIsRuneSafe(t *testing.T) {
+	// "界" is 3 bytes; force a cut that would split a rune if done by raw bytes.
+	long := strings.Repeat("界", (maxNodeNameLen/3)+8)
+	pkt := buildHEP3NodeNamePacket(long)
+
+	hep, err := allFormats.Decode(pkt)
+	if err != nil {
+		t.Fatalf("multi-byte NodeName packet rejected: %v", err)
+	}
+	defer ReleaseHEP(hep)
+
+	if !utf8.ValidString(hep.NodeName) {
+		t.Fatalf("NodeName is invalid UTF-8 after truncation: %q", hep.NodeName)
+	}
+	if len(hep.NodeName) > maxNodeNameLen {
+		t.Fatalf("NodeName len=%d, want <= %d", len(hep.NodeName), maxNodeNameLen)
+	}
+}
+
 func TestNodeNameExactlyAtCapIsUnchanged(t *testing.T) {
 	exact := strings.Repeat("a", maxNodeNameLen)
 	pkt := buildHEP3NodeNamePacket(exact)
@@ -71,7 +80,6 @@ func TestNodeNameExactlyAtCapIsUnchanged(t *testing.T) {
 	}
 }
 
-// TestNodeNameShortPassesThrough verifies a normal short name is unaffected.
 func TestNodeNameShortPassesThrough(t *testing.T) {
 	name := "sip-proxy-01"
 	pkt := buildHEP3NodeNamePacket(name)
@@ -87,7 +95,6 @@ func TestNodeNameShortPassesThrough(t *testing.T) {
 	}
 }
 
-// TestNodeNameEmptyIsAccepted verifies an empty NodeName chunk is harmless.
 func TestNodeNameEmptyIsAccepted(t *testing.T) {
 	pkt := buildHEP3NodeNamePacket("")
 	hep, err := allFormats.Decode(pkt)

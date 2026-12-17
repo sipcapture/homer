@@ -20,10 +20,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strconv"
+	"unicode/utf8"
 )
 
-// maxNodeNameLen caps HEP chunk 0x0013 (NodeName) to prevent unbounded strings
-// from being stored in Prometheus labels (cardinality explosion / OOM).
+// maxNodeNameLen caps HEP chunk 0x0013 (NodeName) so oversized sender strings
+// are not stored or forwarded to metrics and logging.
 const maxNodeNameLen = 128
 
 func (h *HEP) parseHEP(packet []byte) error {
@@ -123,7 +124,11 @@ func (h *HEP) parseHEP(packet []byte) error {
 			h.Vlan = uint32(binary.BigEndian.Uint16(chunkBody))
 		case NodeName:
 			if len(chunkBody) > maxNodeNameLen {
-				chunkBody = chunkBody[:maxNodeNameLen]
+				n := maxNodeNameLen
+				for n > 0 && !utf8.RuneStart(chunkBody[n]) {
+					n--
+				}
+				chunkBody = chunkBody[:n]
 			}
 			h.NodeName = string(chunkBody)
 		default:

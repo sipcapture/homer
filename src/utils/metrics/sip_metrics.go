@@ -209,15 +209,11 @@ type SIPMetricsProcessor struct {
 	cacheSize   int
 	// agentLabel is "node_id" (HEP 0x000c) or "node_name" (HEP 0x0013).
 	// It controls which value fills the Prometheus "node_id" label.
-	agentLabel string
+	agentLabel   string
+	agentLimiter *labelLimiter
 }
 
 const defaultCacheSize = 60 * 1024 * 1024
-
-// maxAgentLabelLen caps the Prometheus node_id label value. HEP senders
-// control NodeName (chunk 0x0013); without a cap, attackers can create
-// unbounded time series by sending unique names → OOM.
-const maxAgentLabelLen = 64
 
 const (
 	AgentLabelNodeID   = "node_id"
@@ -227,9 +223,7 @@ const (
 // ResolveAgentLabel picks the Prometheus node_id label value.
 // mode "node_name" prefers the HEP NodeName (hostname); otherwise NodeID.
 // Empty nodeName falls back to nodeID so RTCP/SIP stay consistent.
-// The returned value is capped at maxAgentLabelLen to prevent cardinality
-// explosion: HEP senders control NodeName and could send unbounded unique
-// strings, creating unlimited Prometheus time series and exhausting memory.
+// The result is UTF-8-safe and length-capped for use as a Prometheus label.
 func ResolveAgentLabel(mode, nodeID, nodeName string) string {
 	var label string
 	if strings.EqualFold(strings.TrimSpace(mode), AgentLabelNodeName) {
@@ -244,20 +238,19 @@ func ResolveAgentLabel(mode, nodeID, nodeName string) string {
 			label = strings.TrimSpace(nodeName)
 		}
 	}
-	if len(label) > maxAgentLabelLen {
-		label = label[:maxAgentLabelLen]
-	}
-	return label
+	return sanitizeLabel(label, maxAgentLabelLen)
 }
 
 // NewSIPMetricsProcessor creates a new SIP metrics processor.
 // agentLabel selects "node_id" or "node_name" for the Prometheus node_id label.
-func NewSIPMetricsProcessor(targetIP, targetName, agentLabel string) *SIPMetricsProcessor {
+// maxAgentLabels bounds distinct agent label values (0 = default).
+func NewSIPMetricsProcessor(targetIP, targetName, agentLabel string, maxAgentLabels int) *SIPMetricsProcessor {
 	p := &SIPMetricsProcessor{
-		TargetConf: new(sync.RWMutex),
-		srdCache:   fastcache.New(defaultCacheSize),
-		cacheSize:  defaultCacheSize,
-		agentLabel: normalizeAgentLabel(agentLabel),
+		TargetConf:   new(sync.RWMutex),
+		srdCache:     fastcache.New(defaultCacheSize),
+		cacheSize:    defaultCacheSize,
+		agentLabel:   normalizeAgentLabel(agentLabel),
+		agentLimiter: newLabelLimiter(maxAgentLabels),
 	}
 
 	p.TargetIP = strings.Split(strings.ReplaceAll(targetIP, " ", ""), ",")
@@ -285,12 +278,12 @@ func normalizeAgentLabel(value string) string {
 }
 
 func (p *SIPMetricsProcessor) agentLabelFor(nodeID, nodeName string) string {
-	return ResolveAgentLabel(p.agentLabel, nodeID, nodeName)
+	return p.agentLimiter.Get(ResolveAgentLabel(p.agentLabel, nodeID, nodeName))
 }
 
 func (p *SIPMetricsProcessor) agentLabelForPacket(pkt *SIPPacketInfo) string {
 	if pkt == nil {
-		return ""
+		return labelUnknown
 	}
 	return p.agentLabelFor(pkt.NodeID, pkt.NodeName)
 }
@@ -315,7 +308,12 @@ type SIPPacketInfo struct {
 
 // ProcessSIPPacket processes a SIP packet and records metrics
 func (p *SIPMetricsProcessor) ProcessSIPPacket(pkt *SIPPacketInfo) {
+	if pkt == nil {
+		return
+	}
 	agent := p.agentLabelForPacket(pkt)
+	response := sanitizeSIPResponse(pkt.Response)
+	method := sanitizeSIPMethod(pkt.CseqMethod)
 
 	// Record packets by type
 	SIPPacketsByType.WithLabelValues(agent, pkt.ProtoString).Inc()
@@ -333,16 +331,16 @@ func (p *SIPMetricsProcessor) ProcessSIPPacket(pkt *SIPPacketInfo) {
 	if pkt.ProtoType == 1 && pkt.Method != "" {
 		if !p.TargetEmpty {
 			if srcHit {
-				SIPMethodResponses.WithLabelValues(srcTarget, "src", agent, pkt.Response, pkt.CseqMethod).Inc()
+				SIPMethodResponses.WithLabelValues(srcTarget, "src", agent, response, method).Inc()
 				if pkt.ReasonVal != "" && strings.Contains(pkt.ReasonVal, "850") {
-					SIPReasonCause.WithLabelValues(srcTarget, extractCause(pkt.ReasonVal), pkt.Response).Inc()
+					SIPReasonCause.WithLabelValues(srcTarget, sanitizeCause(extractCause(pkt.ReasonVal)), response).Inc()
 				}
 			}
 			if dstHit {
-				SIPMethodResponses.WithLabelValues(dstTarget, "dst", agent, pkt.Response, pkt.CseqMethod).Inc()
+				SIPMethodResponses.WithLabelValues(dstTarget, "dst", agent, response, method).Inc()
 			}
 			if !srcHit && !dstHit {
-				SIPMethodResponses.WithLabelValues("unknown", "", agent, pkt.Response, pkt.CseqMethod).Inc()
+				SIPMethodResponses.WithLabelValues("unknown", "", agent, response, method).Inc()
 			}
 		}
 
@@ -354,7 +352,7 @@ func (p *SIPMetricsProcessor) ProcessSIPPacket(pkt *SIPPacketInfo) {
 			callID = callID[:len(callID)-6]
 		}
 
-		// Track INVITE and REGISTER requests
+		// Track INVITE and REGISTER requests (use raw fields for protocol logic)
 		if !skip && ((pkt.Response == "INVITE" && pkt.CseqMethod == "INVITE") ||
 			(pkt.Response == "REGISTER" && pkt.CseqMethod == "REGISTER")) {
 			sid := []byte(callID)
@@ -408,10 +406,10 @@ func (p *SIPMetricsProcessor) ProcessSIPPacket(pkt *SIPPacketInfo) {
 				return
 			}
 			p.srdCache.Set(k, nil)
-			SIPMethodResponses.WithLabelValues(agent, "", agent, pkt.Response, pkt.CseqMethod).Inc()
+			SIPMethodResponses.WithLabelValues(agent, "", agent, response, method).Inc()
 
 			if pkt.ReasonVal != "" && strings.Contains(pkt.ReasonVal, "850") {
-				SIPReasonCause.WithLabelValues("unknown", extractCause(pkt.ReasonVal), pkt.Response).Inc()
+				SIPReasonCause.WithLabelValues("unknown", sanitizeCause(extractCause(pkt.ReasonVal)), response).Inc()
 			}
 		}
 	}
