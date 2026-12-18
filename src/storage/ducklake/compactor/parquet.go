@@ -113,8 +113,10 @@ func readParquetFooterSize(path string) (int64, error) {
 	return int64(binary.LittleEndian.Uint32(tail[:4])), nil
 }
 
-// jsonLogicalColumns reports which top-level columns of a parquet file carry the
-// JSON logical type.
+// sourceEncoding retains the Parquet annotations needed for a lossless merge.
+// DuckLake stores small decimals as integers. Preserve fixed-width bytes
+// for files that already use them. verifyRoundTrip rejects a mixture of
+// incompatible encodings before the writer opens.
 //
 // The Arrow bridge is lossy in one direction: reading BYTE_ARRAY/JSON yields a
 // plain `binary` field (unlike UUID, it does not consult the extension registry),
@@ -122,15 +124,23 @@ func readParquetFooterSize(path string) (int64, error) {
 // file, because the table declares the column as JSON while the file says BLOB.
 // Re-declaring those fields with the arrow.json extension type restores the
 // annotation on write, since pqarrow honours ParquetLogicalType().
-func jsonLogicalColumns(sc *schema.Schema) map[string]bool {
-	out := make(map[string]bool)
+type sourceEncoding struct {
+	jsonNames    map[string]bool
+	fixedDecimal bool
+}
+
+func (enc *sourceEncoding) observe(sc *schema.Schema) {
 	for i := 0; i < sc.NumColumns(); i++ {
 		col := sc.Column(i)
-		if _, ok := col.LogicalType().(schema.JSONLogicalType); ok {
-			out[col.Name()] = true
+		switch t := col.LogicalType().(type) {
+		case schema.JSONLogicalType:
+			enc.jsonNames[col.Name()] = true
+		case schema.DecimalLogicalType:
+			if t.Precision() <= 18 && col.PhysicalType() == parquet.Types.FixedLenByteArray {
+				enc.fixedDecimal = true
+			}
 		}
 	}
-	return out
 }
 
 // jsonAnnotatedSchema returns schema with every field named in jsonCols redeclared
@@ -263,8 +273,8 @@ func verifyRoundTrip(src *schema.Schema, outSchema *arrow.Schema, props *parquet
 // unifyArrowSchemas builds the column-name union of schemas, preserving the
 // order of the first schema and appending fields discovered later. A column that
 // appears in more than one schema must keep a compatible Arrow type; the first
-// occurrence wins. Missing columns are filled with nulls at write time (see
-// projectTableToSchema), matching how DuckDB reads mixed-schema partitions.
+// occurrence wins. completeSchema checks whether the missing columns can
+// safely be filled with nulls before projectTableToSchema writes any rows.
 func unifyArrowSchemas(schemas []*arrow.Schema) (*arrow.Schema, error) {
 	if len(schemas) == 0 {
 		return nil, fmt.Errorf("unifyArrowSchemas: no schemas")
@@ -372,14 +382,13 @@ func maxRowGroupBytes(path string) (int64, error) {
 // parquet file at outPath, copying one row group at a time so peak memory is
 // bounded by the largest single row group rather than the whole partition.
 //
-// The output schema combines the input columns by name. A positive isupBodyID
-// also includes the catalog's isup_body field when every input predates it.
-// Missing values are written as NULL. The first file sets the compression codec.
+// The output combines input fields with compatible additions from the
+// catalog. The first file sets the compression codec.
 //
 // Panics from the Arrow stack (schema mismatches used to panic inside
 // array.NewTable) are recovered so the caller gets an error and any partial
 // outPath is removed — an aborted merge must not leave footer-less debris.
-func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string, isupBodyID int32) (mr mergeResult, err error) {
+func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string, columns []catalogColumn) (mr mergeResult, err error) {
 	if len(srcPaths) == 0 {
 		return mergeResult{}, fmt.Errorf("mergeParquetFiles: no source files")
 	}
@@ -412,7 +421,7 @@ func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string, i
 	}()
 
 	arrowSchemas := make([]*arrow.Schema, len(srcPaths))
-	jsonNames := make(map[string]bool)
+	enc := sourceEncoding{jsonNames: make(map[string]bool)}
 	codec := compress.Codecs.Snappy
 	for i, src := range srcPaths {
 		rdr, openErr := file.OpenParquetFile(src, false)
@@ -425,9 +434,7 @@ func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string, i
 				codec = cc.Compression()
 			}
 		}
-		for name := range jsonLogicalColumns(rdr.MetaData().Schema) {
-			jsonNames[name] = true
-		}
+		enc.observe(rdr.MetaData().Schema)
 		fr, frErr := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
 		if frErr != nil {
 			return mergeResult{}, fmt.Errorf("arrow reader %s: %w", src, frErr)
@@ -439,30 +446,18 @@ func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string, i
 		arrowSchemas[i] = sc
 	}
 
-	unified, err := unifyArrowSchemas(arrowSchemas)
+	unified, err := completeSchema(arrowSchemas, columns)
 	if err != nil {
 		return mergeResult{}, err
 	}
-	// A batch can consist entirely of pre-migration files even when the
-	// partition also contains newer ones. DuckLake requires the column on
-	// each output. projectTableToSchema supplies NULLs for the absent field.
-	if isupBodyID > 0 && !unified.HasField("isup_body") {
-		fields := append(unified.Fields(), arrow.Field{
-			Name: "isup_body", Type: arrow.BinaryTypes.Binary, Nullable: true,
-			Metadata: arrow.MetadataFrom(map[string]string{
-				"PARQUET:field_id": fmt.Sprint(isupBodyID),
-			}),
-		})
-		md := unified.Metadata()
-		unified = arrow.NewSchema(fields, &md)
-	}
-	outSchema, jsonCols, err := jsonAnnotatedSchema(unified, jsonNames)
+	outSchema, jsonCols, err := jsonAnnotatedSchema(unified, enc.jsonNames)
 	if err != nil {
 		return mergeResult{}, err
 	}
 
 	writerProps := parquet.NewWriterProperties(
 		parquet.WithCompression(codec),
+		parquet.WithStoreDecimalAsInteger(!enc.fixedDecimal),
 		parquet.WithCreatedBy("homer-native-compactor"),
 	)
 	// Checked before anything is written, so an unsupported column costs nothing.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	_ "github.com/duckdb/duckdb-go/v2"
@@ -220,6 +221,25 @@ func TestNativeCompactionISUPAcrossBatches(t *testing.T) {
 	}
 }
 
+func TestReadTableMetaActiveTopLevelColumns(t *testing.T) {
+	f := newLakeFixture(t)
+	f.mustExec(t, `CREATE SCHEMA lake.other`)
+	f.mustExec(t, `CREATE TABLE lake.other.calls (unrelated VARCHAR)`)
+	f.mustExec(t, `ALTER TABLE lake.calls DROP COLUMN payload`)
+	f.mustExec(t, `ALTER TABLE lake.calls ADD COLUMN info STRUCT(note VARCHAR)`)
+	meta, ok, err := readTableMeta(t.Context(), f.db, f.lake, f.table)
+	if err != nil || !ok {
+		t.Fatalf("table metadata: found=%v err=%v", ok, err)
+	}
+	var names []string
+	for _, c := range meta.columns {
+		names = append(names, c.name)
+	}
+	if !slices.Equal(names, []string{"d", "id", "method", "info"}) || !meta.columns[0].partition {
+		t.Fatalf("unexpected catalog columns: %+v", meta.columns)
+	}
+}
+
 // A non-NULL initial default gives legacy rows a value that NULL padding
 // would silently discard.
 func TestISUPNonNullDefaultDisablesPadding(t *testing.T) {
@@ -232,9 +252,15 @@ func TestISUPNonNullDefaultDisablesPadding(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("table metadata: found=%v err=%v", ok, err)
 	}
-	if meta.isupBodyID != 0 {
-		t.Fatal("enabled NULL padding for a column with a non-NULL initial default")
+	for _, c := range meta.columns {
+		if c.name == "isup_body" {
+			if c.canPad {
+				t.Fatal("enabled NULL padding for a column with a non-NULL initial default")
+			}
+			return
+		}
 	}
+	t.Fatal("missing isup_body metadata")
 }
 
 // TestNativeCompactionPreservesDataAndCatalog is the regression test for the

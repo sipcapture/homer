@@ -88,7 +88,7 @@ func TestMergeRealHomerParquet(t *testing.T) {
 	}
 
 	out := filepath.Join(t.TempDir(), "merged.parquet")
-	mr, err := mergeParquetFiles(context.Background(), srcs, out, 0)
+	mr, err := mergeParquetFiles(context.Background(), srcs, out, nil)
 	if err != nil {
 		t.Fatalf("merge real parquet: %v", err)
 	}
@@ -116,7 +116,7 @@ func TestMergeParquetFiles(t *testing.T) {
 	writeTestParquet(t, a, []int64{0, 1, 2}, []string{"x", "y", "z"})
 	writeTestParquet(t, b, []int64{3, 4}, []string{"p", "q"})
 
-	mr, err := mergeParquetFiles(context.Background(), []string{a, b}, out, 0)
+	mr, err := mergeParquetFiles(context.Background(), []string{a, b}, out, nil)
 	if err != nil {
 		t.Fatalf("mergeParquetFiles: %v", err)
 	}
@@ -211,6 +211,14 @@ func writeCallLikeParquet(t *testing.T, path string, withISUP bool, ids []int64,
 	}
 }
 
+func callLikeColumns(id int32) []catalogColumn {
+	return []catalogColumn{
+		{id: 1, name: "id", typeName: "int64"},
+		{id: 2, name: "data_extra", typeName: "json"},
+		{id: id, name: "isup_body", typeName: "blob", canPad: true},
+	}
+}
+
 // TestMergeParquetFilesSchemaEvolution is the #1160 regression: a date partition
 // that holds files from two writer versions (without / with isup_body) must merge
 // without panicking, filling the new column with nulls for older rows.
@@ -231,7 +239,7 @@ func TestMergeParquetFilesSchemaEvolution(t *testing.T) {
 		{newPath, oldPath},
 	} {
 		out = filepath.Join(dir, "out-"+filepath.Base(srcs[0])+".parquet")
-		mr, err := mergeParquetFiles(context.Background(), srcs, out, 19)
+		mr, err := mergeParquetFiles(context.Background(), srcs, out, callLikeColumns(19))
 		if err != nil {
 			t.Fatalf("merge %v: %v", srcs, err)
 		}
@@ -251,6 +259,9 @@ func TestMergeParquetFilesSchemaEvolution(t *testing.T) {
 		for i := 0; i < rdr.MetaData().Schema.NumColumns(); i++ {
 			col := rdr.MetaData().Schema.Column(i)
 			names[col.Name()] = true
+			if col.Name() == "isup_body" && col.SchemaNode().FieldID() != 19 {
+				t.Errorf("merge %v: wrong isup_body field ID: %d", srcs, col.SchemaNode().FieldID())
+			}
 			if col.Name() == "data_extra" {
 				_, dataExtraJSON = col.LogicalType().(schema.JSONLogicalType)
 			}
@@ -274,7 +285,11 @@ func TestMergeLegacyOnlySIPBatch(t *testing.T) {
 			dir := t.TempDir()
 			src, out := filepath.Join(dir, "old.parquet"), filepath.Join(dir, "out.parquet")
 			writeCallLikeParquet(t, src, false, []int64{7, 7}, []string{"{}", "{}"}, nil)
-			if _, err := mergeParquetFiles(context.Background(), []string{src}, out, tc.id); err != nil {
+			var columns []catalogColumn
+			if tc.id != 0 {
+				columns = callLikeColumns(tc.id)
+			}
+			if _, err := mergeParquetFiles(context.Background(), []string{src}, out, columns); err != nil {
 				t.Fatal(err)
 			}
 			r, err := file.OpenParquetFile(out, false)
@@ -319,7 +334,7 @@ func TestMergeParquetFilesCleansPartialOutputOnError(t *testing.T) {
 	missing := filepath.Join(dir, "missing.parquet")
 	out := filepath.Join(dir, "out.parquet")
 
-	_, err := mergeParquetFiles(context.Background(), []string{a, missing}, out, 0)
+	_, err := mergeParquetFiles(context.Background(), []string{a, missing}, out, nil)
 	if err == nil {
 		t.Fatal("expected error for missing source")
 	}
@@ -343,5 +358,69 @@ func TestUnifyArrowSchemasAppendsNewColumns(t *testing.T) {
 	}
 	if got.Field(2).Name != "isup_body" {
 		t.Errorf("Field(2)=%q, want isup_body", got.Field(2).Name)
+	}
+}
+
+func TestCompleteSchemaRejectsUnsafePadding(t *testing.T) {
+	field := func(name, id string) arrow.Field {
+		return arrow.Field{Name: name, Type: arrow.BinaryTypes.String,
+			Metadata: arrow.MetadataFrom(map[string]string{"PARQUET:field_id": id})}
+	}
+	empty := arrow.NewSchema(nil, nil)
+	current := arrow.NewSchema([]arrow.Field{field("label", "2")}, nil)
+	old := arrow.NewSchema([]arrow.Field{field("old", "2")}, nil)
+	unknown := arrow.NewSchema([]arrow.Field{field("old", "-1")}, nil)
+	reused := arrow.NewSchema([]arrow.Field{field("label", "1")}, nil)
+	dup := arrow.NewSchema([]arrow.Field{field("label", "2"), field("label", "2")}, nil)
+	label := catalogColumn{id: 2, name: "label", typeName: "varchar", canPad: true}
+	for _, tc := range []struct {
+		name   string
+		inputs []*arrow.Schema
+		col    catalogColumn
+		want   string
+	}{
+		{"required", []*arrow.Schema{empty}, catalogColumn{id: 2, name: "label", typeName: "varchar"}, "cannot fill"},
+		{"partition", []*arrow.Schema{current, empty}, catalogColumn{id: 2, name: "label", partition: true, canPad: true}, "cannot fill"},
+		{"renamed", []*arrow.Schema{old}, label, "renamed"},
+		{"unknown legacy name", []*arrow.Schema{unknown}, label, "unmapped"},
+		{"reused name", []*arrow.Schema{current, reused}, label, "expected 2"},
+		{"duplicate", []*arrow.Schema{dup, empty}, label, "duplicate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := completeSchema(tc.inputs, []catalogColumn{tc.col}); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestCompleteSchemaPreservesPresentAndHiveFields(t *testing.T) {
+	columns := []catalogColumn{
+		{id: 1, name: "d", typeName: "date", partition: true},
+		{id: 2, name: "id", typeName: "int64"},
+		{id: 3, name: "val", typeName: "varchar"},
+	}
+	got, err := completeSchema([]*arrow.Schema{testSchema(), testSchema()}, columns)
+	if err != nil || !got.Equal(testSchema()) {
+		t.Fatalf("expected unchanged fields and no synthetic partition column: %v, %v", got, err)
+	}
+}
+
+func TestMergeRejectsUnknownPaddingBeforeWrite(t *testing.T) {
+	dir := t.TempDir()
+	src, out := filepath.Join(dir, "in.parquet"), filepath.Join(dir, "out.parquet")
+	writeTestParquet(t, src, []int64{7}, []string{"x"})
+	for _, typ := range []string{"struct", "time_ns", "int128", "decimal(39,1)", "decimal(4,5)", "unknown"} {
+		columns := []catalogColumn{
+			{id: 1, name: "id"}, {id: 2, name: "val"},
+			{id: 3, name: "missing", typeName: typ, canPad: true},
+		}
+		_, err := mergeParquetFiles(t.Context(), []string{src}, out, columns)
+		if err == nil || !strings.Contains(err.Error(), typ) {
+			t.Fatalf("expected rejection of %q, got %v", typ, err)
+		}
+		if _, err := os.Stat(out); !os.IsNotExist(err) {
+			t.Fatalf("unexpected output for %q: %v", typ, err)
+		}
 	}
 }
