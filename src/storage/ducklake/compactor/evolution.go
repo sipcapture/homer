@@ -125,9 +125,9 @@ func paddingType(name string) (arrow.DataType, error) {
 		return extensions.NewJSONType(arrow.BinaryTypes.String)
 	}
 	if match := decimalType.FindStringSubmatch(name); match != nil {
-		precision, _ := strconv.Atoi(match[1])
-		scale, _ := strconv.Atoi(match[2])
-		if precision > 0 && precision <= 38 && scale <= precision {
+		precision, perr := strconv.ParseInt(match[1], 10, 8)
+		scale, serr := strconv.ParseInt(match[2], 10, 8)
+		if perr == nil && serr == nil && precision > 0 && precision <= 38 && scale >= 0 && scale <= precision {
 			return &arrow.Decimal128Type{Precision: int32(precision), Scale: int32(scale)}, nil
 		}
 	}

@@ -424,3 +424,41 @@ func TestMergeRejectsUnknownPaddingBeforeWrite(t *testing.T) {
 		}
 	}
 }
+
+func TestPaddingTypeDecimal(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		precision int32
+		scale     int32
+		wantErr   bool
+	}{
+		{"decimal(18,3)", 18, 3, false},
+		{"decimal(38,38)", 38, 38, false},
+		{"decimal(1,0)", 1, 0, false},
+		{"decimal(0,0)", 0, 0, true},
+		{"decimal(39,1)", 0, 0, true},
+		{"decimal(4,5)", 0, 0, true},
+		{"decimal(99,99)", 0, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := paddingType(tc.name)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("paddingType(%q) succeeded, want error", tc.name)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("paddingType(%q): %v", tc.name, err)
+			}
+			dt, ok := got.(*arrow.Decimal128Type)
+			if !ok {
+				t.Fatalf("paddingType(%q) type %T, want *arrow.Decimal128Type", tc.name, got)
+			}
+			if dt.Precision != tc.precision || dt.Scale != tc.scale {
+				t.Fatalf("paddingType(%q) precision=%d scale=%d, want %d/%d",
+					tc.name, dt.Precision, dt.Scale, tc.precision, tc.scale)
+			}
+		})
+	}
+}
