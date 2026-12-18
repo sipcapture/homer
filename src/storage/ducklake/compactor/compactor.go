@@ -375,7 +375,7 @@ func compactPartition(
 		outRel := newOutputRelPath(files[batch[0]].path)
 		outAbs := tableFileAbs(opts.DataPath, meta.tablePath, outRel, 1)
 
-		mr, err := mergeParquetFiles(ctx, srcAbs, outAbs, meta.isupBodyID)
+		mr, err := mergeParquetFiles(ctx, srcAbs, outAbs, meta.columns)
 		if err != nil {
 			cleanup()
 			return pr, fmt.Errorf("merge partition %s: %w", partVal, err)

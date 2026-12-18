@@ -43,10 +43,20 @@ type partitionKey struct {
 
 // tableMeta is the metadata needed to plan and register one table's compaction.
 type tableMeta struct {
-	tableID    int64
-	tablePath  string
-	partition  partitionKey
-	isupBodyID int32 // zero when the SIP schema migration does not apply
+	tableID   int64
+	tablePath string
+	partition partitionKey
+	columns   []catalogColumn
+}
+
+// catalogColumn describes an active top-level field. The initial default
+// determines how DuckLake reads old rows, even after ALTER ... SET DEFAULT.
+type catalogColumn struct {
+	id        int32
+	name      string
+	typeName  string
+	canPad    bool
+	partition bool
 }
 
 // sourceFile is one active parquet file of a table within a single partition.
@@ -66,14 +76,16 @@ type sourceFile struct {
 	ageSec sql.NullInt64
 }
 
-// readTableMeta resolves the active table id, its data path and its partition
-// key. ok is false when the table does not exist.
+// readTableMeta resolves the active main table, its data path, partition
+// key and top-level columns. ok is false when the table does not exist.
 func readTableMeta(ctx context.Context, db *sql.DB, lakeName, tableName string) (tableMeta, bool, error) {
 	md := metadataSchema(lakeName)
 	var m tableMeta
 	err := db.QueryRowContext(ctx, fmt.Sprintf(
-		`SELECT table_id, path FROM %s.ducklake_table
-		  WHERE table_name = ? AND end_snapshot IS NULL`, md), tableName).
+		`SELECT t.table_id, t.path FROM %[1]s.ducklake_table t
+		   JOIN %[1]s.ducklake_schema s ON s.schema_id = t.schema_id
+		  WHERE t.table_name = ? AND t.end_snapshot IS NULL
+		    AND s.schema_name = 'main' AND s.end_snapshot IS NULL`, md), tableName).
 		Scan(&m.tableID, &m.tablePath)
 	if err == sql.ErrNoRows {
 		return m, false, nil
@@ -87,20 +99,28 @@ func readTableMeta(ctx context.Context, db *sql.DB, lakeName, tableName string) 
 		return m, false, err
 	}
 	m.partition = pk
-	// Look up the actual column ID: it differs between SIP profiles. Only
-	// synthesize the nullable BLOB from HOMER's additive SIP-I migration.
-	// Keep strict registration for any other schema drift.
-	switch tableName {
-	case "hep_proto_1_call", "hep_proto_1_default", "hep_proto_1_registration", "hep_proto_1_siprec":
-		err = db.QueryRowContext(ctx, fmt.Sprintf(
-			`SELECT column_id FROM %s.ducklake_column
-			  WHERE table_id = ? AND end_snapshot IS NULL AND parent_column IS NULL
-			    AND column_name = 'isup_body' AND lower(column_type) = 'blob'
-			    AND nulls_allowed AND initial_default IS NULL`, md), m.tableID).
-			Scan(&m.isupBodyID)
-		if err != nil && err != sql.ErrNoRows {
-			return m, false, fmt.Errorf("read isup_body metadata for %q: %w", tableName, err)
+	// Keep non-paddable fields too: a newer input in a mixed batch can
+	// otherwise hide an unsafe NULL projection for an older file.
+	rows, err := db.QueryContext(ctx, fmt.Sprintf(
+		`SELECT column_id, column_name, lower(column_type),
+		        COALESCE(nulls_allowed, false) AND initial_default IS NULL
+		   FROM %s.ducklake_column
+		  WHERE table_id = ? AND end_snapshot IS NULL AND parent_column IS NULL
+		  ORDER BY column_order, column_id`, md), m.tableID)
+	if err != nil {
+		return m, false, fmt.Errorf("read columns for %q: %w", tableName, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var c catalogColumn
+		if err := rows.Scan(&c.id, &c.name, &c.typeName, &c.canPad); err != nil {
+			return m, false, fmt.Errorf("read column for %q: %w", tableName, err)
 		}
+		c.partition = c.name == pk.columnName
+		m.columns = append(m.columns, c)
+	}
+	if err := rows.Err(); err != nil {
+		return m, false, err
 	}
 	return m, true, nil
 }

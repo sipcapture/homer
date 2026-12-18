@@ -418,9 +418,16 @@ Leaving `engine` unset (or `"duckdb"`) uses the DuckLake merge.
 
 A release that adds a column to a HEP table (for example `isup_body` on
 `hep_proto_1_call`) keeps writing into the same `date=` partition as the
-previous binary. The native merge unions Arrow schemas by column name and
-fills columns missing from older files with nulls, so mixed partitions stay
-mergeable. Reads already did that via DuckDB; compaction now matches.
+previous binary. The native compactor reads active top-level columns from
+`ducklake_column` and checks each input file. For a nullable column whose
+`initial_default` is NULL, it fills missing values with typed NULLs. If a
+whole batch predates the addition, the catalog supplies the type and field
+ID. Changing the current default later does not change older rows.
+
+Registration remains strict. If a missing column requires a non-NULL value,
+has an ambiguous field ID, or needs a type the compactor cannot synthesize
+(such as a nested type), the partition swap is aborted and the original
+files remain active.
 
 If you are on a build that still panics with `arrow/array: table schema
 mismatch` on native merge after such an upgrade, either turn compaction off
