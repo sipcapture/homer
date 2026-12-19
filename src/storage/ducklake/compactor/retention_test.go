@@ -2,6 +2,7 @@ package compactor
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"testing"
 )
@@ -141,4 +142,106 @@ func TestRetentionDayAlignedCutoffKeepsCompactionWorking(t *testing.T) {
 		t.Errorf("row count changed by compaction: %d -> %d", rows, after)
 	}
 	f.assertCatalogHealthy(t)
+}
+
+// A later retention pass retires the rest of a partially deleted file.
+// Its delete marker can outlive it until the post-merge snapshot cleanup.
+func TestRetentionCrossesFileBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		cutoff             string
+		rows, files        int64
+		compacted, blocked int
+	}{
+		{"08:00:00", 40, 2, 2, 0}, // same day, two clean files left
+		{"09:30:00", 38, 3, 1, 1}, // next file partially deleted
+	} {
+		t.Run(tc.cutoff, func(t *testing.T) {
+			f := newRetentionFixture(t)
+			cleanup := func() {
+				f.mustExec(t, "CALL ducklake_expire_snapshots('lake', older_than => NOW() + INTERVAL 1 DAY)")
+				f.mustExec(t, "CALL ducklake_cleanup_old_files('lake', cleanup_all => true)")
+			}
+			f.mustExec(t, `DELETE FROM lake.hep WHERE "timestamp" < TIMESTAMP '2026-05-29 01:30:00'`)
+			cleanup()
+			var previous int64
+			if err := f.db.QueryRow("SELECT * FROM ducklake_current_snapshot('lake')").Scan(&previous); err != nil {
+				t.Fatal(err)
+			}
+			f.mustExec(t, `DELETE FROM lake.hep WHERE "timestamp" < CAST(? AS TIMESTAMP)`, "2026-05-29 "+tc.cutoff)
+			if got := f.countTable(t, "hep"); got != tc.rows {
+				t.Fatalf("retention left %d rows, want %d", got, tc.rows)
+			}
+			f.mustExec(t, "CREATE TEMP TABLE expected AS FROM lake.hep")
+			checkRows := func() {
+				t.Helper()
+				var diff int
+				err := f.db.QueryRow(`SELECT count(*) FROM (
+                    (FROM expected EXCEPT ALL FROM lake.hep)
+                    UNION ALL (FROM lake.hep EXCEPT ALL FROM expected))`).Scan(&diff)
+				if err != nil || diff != 0 {
+					t.Fatalf("row differences=%d err=%v", diff, err)
+				}
+				f.assertSnapshotsHealthy(t)
+			}
+			res, err := CompactTable(t.Context(), f.options(), "hep")
+			if err != nil || res.Skipped || res.PartitionsCompacted != tc.compacted ||
+				res.PartitionsSkippedDeletes != tc.blocked || f.activeFiles(t) != tc.files {
+				t.Fatalf("unexpected merge before snapshot cleanup: %+v err=%v", res, err)
+			}
+			checkRows()
+			// The old delete marker still matters for readers of the previous snapshot.
+			var historical int64
+			q := fmt.Sprintf("SELECT count(*) FROM lake.hep AT (VERSION => %d)", previous)
+			if err := f.db.QueryRow(q).Scan(&historical); err != nil || historical != 46 {
+				t.Fatalf("previous snapshot: rows=%d want 46, err=%v", historical, err)
+			}
+			cleanup()
+			checkRows()
+			assertEveryActiveFileExists(t, f)
+		})
+	}
+}
+
+// Use ordinary in-memory tables to exercise broken references without
+// modifying a real DuckLake catalog or depending on its cleanup timing.
+func TestUnattributedDeleteFiles(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	f := &lakeFixture{db: db}
+	f.mustExec(t, "CREATE SCHEMA __ducklake_metadata_probe")
+	f.mustExec(t, "CREATE TABLE __ducklake_metadata_probe.ducklake_snapshot AS SELECT 10 AS snapshot_id")
+	f.mustExec(t, `CREATE TABLE __ducklake_metadata_probe.ducklake_data_file AS
+		SELECT * FROM (VALUES (1, 1, 3, NULL), (2, 1, 3, 10), (3, 1, 3, 7), (4, 1, 3, 11))
+		AS df(data_file_id, table_id, begin_snapshot, end_snapshot)`)
+	f.mustExec(t, `CREATE TABLE __ducklake_metadata_probe.ducklake_delete_file
+		(data_file_id INTEGER, table_id INTEGER, begin_snapshot INTEGER, end_snapshot INTEGER)`)
+	for _, tc := range []struct {
+		name               string
+		file, table, begin int
+		want               int64
+	}{
+		{"active", 1, 1, 5, 0},
+		{"retired at latest snapshot", 2, 1, 5, 0},
+		{"retired earlier", 3, 1, 5, 0},
+		{"other table", 2, 2, 5, 1},
+		{"missing file", 99, 1, 5, 1},
+		{"before creation", 2, 1, 2, 1},
+		{"at retirement", 3, 1, 7, 1},
+		{"after retirement", 3, 1, 8, 1},
+		{"future retirement", 4, 1, 5, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.mustExec(t, "DELETE FROM __ducklake_metadata_probe.ducklake_delete_file")
+			f.mustExec(t, "INSERT INTO __ducklake_metadata_probe.ducklake_delete_file VALUES (?, ?, ?, NULL)",
+				tc.file, tc.table, tc.begin)
+			got, err := unattributedDeleteFiles(t.Context(), db, "probe", int64(tc.table))
+			if err != nil || got != tc.want {
+				t.Fatalf("unattributed=%d want %d err=%v", got, tc.want, err)
+			}
+		})
+	}
 }

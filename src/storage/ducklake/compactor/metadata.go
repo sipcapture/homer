@@ -172,15 +172,14 @@ func (p partitionKey) usable() bool {
 		safeTypeName.MatchString(p.columnType)
 }
 
-// unattributedDeleteFiles counts the table's active row-level delete files that
-// cannot be traced to one of its active data files.
+// unattributedDeleteFiles counts open delete markers whose target is unknown.
+// activeFilesByPartition separately marks live files with row-level deletes.
 //
-// Retiring a partition with a single DELETE cannot preserve row-level deletes, so
-// affected partitions must be left alone. Almost every delete file names the data
-// file it applies to, which places it in a partition and lets the rest of the
-// table compact (retention hits only the partition holding the cutoff). A delete
-// file that resolves to no active data file cannot be placed, so the whole table
-// is skipped instead of guessing.
+// Retention can retire the remainder of a partially deleted file before
+// snapshot cleanup closes its delete marker. The marker still matters for
+// older readers but cannot affect a live file. Only accept that case if the
+// same file was live when the marker was created and has since been retired.
+// Earlier snapshot rows may already have expired.
 func unattributedDeleteFiles(ctx context.Context, db *sql.DB, lakeName string, tableID int64) (int64, error) {
 	md := metadataSchema(lakeName)
 	var n int64
@@ -190,7 +189,11 @@ func unattributedDeleteFiles(ctx context.Context, db *sql.DB, lakeName string, t
 		    AND NOT EXISTS (SELECT 1 FROM %[1]s.ducklake_data_file df
 		                     WHERE df.data_file_id = dfx.data_file_id
 		                       AND df.table_id = dfx.table_id
-		                       AND df.end_snapshot IS NULL)`, md), tableID).Scan(&n)
+		                       AND (df.end_snapshot IS NULL OR (
+		                            df.begin_snapshot <= dfx.begin_snapshot
+		                        AND dfx.begin_snapshot < df.end_snapshot
+		                        AND df.end_snapshot <= (SELECT MAX(snapshot_id)
+		                                                  FROM %[1]s.ducklake_snapshot))))`, md), tableID).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("count unattributed delete files: %w", err)
 	}
