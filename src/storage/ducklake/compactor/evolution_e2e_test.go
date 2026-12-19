@@ -1,6 +1,7 @@
 package compactor
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -38,11 +39,38 @@ func TestNativeCompactionRejectsMixedNonNullDefault(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		f.mustExec(t, `INSERT INTO lake.calls VALUES (DATE '2026-01-05', 3, 'BYE', 'new', 1)`)
 	}
-	// A current-only batch can merge. Failure in the mixed batch must also
-	// discard the first output without swapping any files.
-	err := f.compactCallPairs(t, [][]int{{1, 2}, {0, 3}})
-	if err == nil || !strings.Contains(err.Error(), `cannot fill missing column "attempts" with NULL`) {
-		t.Fatalf("expected rejection of non-NULL initial default, got %v", err)
+	// The first pair is valid. The mixed second pair must fail before
+	// even the first output is written, including with the size guard off.
+	for _, budget := range []int64{0, 256 << 20} {
+		opts := f.options()
+		opts.MaxRowGroupBytes = budget
+		pr, err := f.compactPairs(t, opts, [][]int{{1, 2}, {0, 3}})
+		if pr.filesCreated != 0 || pr.filesMerged != 0 {
+			t.Errorf("wasted merge before schema rejection: %+v", pr)
+		}
+		if err == nil || !strings.Contains(err.Error(), `cannot fill missing column "attempts" with NULL`) {
+			t.Fatalf("expected rejection of non-NULL initial default, got %v", err)
+		}
+		f.assertCallSnapshot(t, 4)
+		if got := countParquetOnDisk(t, f.dataPath); got != 4 {
+			t.Fatalf("found %d files on disk, want only the 4 inputs", got)
+		}
+	}
+}
+
+// A later batch can have a valid schema but exceed the memory budget.
+// The shared footer scan must still reject it before the first merge.
+func TestPreflightChecksRowGroupBudgetInLastBatch(t *testing.T) {
+	f := newLakeFixture(t)
+	for i := 0; i < 3; i++ {
+		f.insertBatch(t, "2026-01-05", 1, 3)
+	}
+	f.insertBatch(t, "2026-01-05", 3, 10003)
+	opts := f.options()
+	opts.MaxRowGroupBytes = 4096
+	pr, err := f.compactPairs(t, opts, [][]int{{0, 1}, {2, 3}})
+	if !errors.Is(err, errRowGroupBudget) || pr.filesCreated != 0 || pr.filesMerged != 0 {
+		t.Fatalf("expected early rejection of oversized row group: %+v err=%v", pr, err)
 	}
 	f.assertCallSnapshot(t, 4)
 	if got := countParquetOnDisk(t, f.dataPath); got != 4 {
@@ -80,6 +108,12 @@ func TestNativeCompactionPaddingTypes(t *testing.T) {
 
 func (f *lakeFixture) compactCallPairs(t *testing.T, batches [][]int) error {
 	t.Helper()
+	_, err := f.compactPairs(t, f.options(), batches)
+	return err
+}
+
+func (f *lakeFixture) compactPairs(t *testing.T, opts Options, batches [][]int) (partitionResult, error) {
+	t.Helper()
 	const day = "2026-01-05"
 	ctx := t.Context()
 	f.mustExec(t, `CREATE OR REPLACE TEMP TABLE expected AS SELECT * FROM lake.calls`)
@@ -95,8 +129,7 @@ func (f *lakeFixture) compactCallPairs(t *testing.T, batches [][]int) error {
 	if wantFiles := 2 * len(batches); len(files) != wantFiles {
 		t.Fatalf("got %d input files, want %d", len(files), wantFiles)
 	}
-	_, err = compactPartition(ctx, f.options(), meta, f.table, day, files, batches)
-	return err
+	return compactPartition(ctx, opts, meta, f.table, day, files, batches)
 }
 
 func (f *lakeFixture) assertCallSnapshot(t *testing.T, wantFiles int64) {

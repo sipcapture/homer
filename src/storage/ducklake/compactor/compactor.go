@@ -119,23 +119,8 @@ type Result struct {
 	PartitionsSkippedLarge int
 }
 
-// largestRowGroup returns the biggest uncompressed row group across the
-// partition's files, with the file it came from.
-func largestRowGroup(opts Options, meta tableMeta, files []sourceFile) (int64, string, error) {
-	var biggest int64
-	var from string
-	for _, f := range files {
-		abs := tableFileAbs(opts.DataPath, meta.tablePath, f.path, f.pathIsRel)
-		size, err := maxRowGroupBytes(abs)
-		if err != nil {
-			return 0, "", err
-		}
-		if size > biggest {
-			biggest, from = size, abs
-		}
-	}
-	return biggest, from, nil
-}
+// A file that cannot be sized also fails the row-group budget check.
+var errRowGroupBudget = errors.New("row group size check failed")
 
 // partitionHasDeletes reports whether any of the partition's files has rows
 // deleted individually, which rules out retiring the partition as a whole.
@@ -292,25 +277,14 @@ func CompactTable(ctx context.Context, opts Options, tableName string) (Result, 
 		if !worth {
 			continue
 		}
-		if budget := opts.MaxRowGroupBytes; budget > 0 {
-			biggest, path, err := largestRowGroup(opts, meta, files)
-			if err != nil {
-				logger.Warn("native compactor: cannot size row groups, leaving partition alone",
+		pr, err := compactPartition(ctx, opts, meta, tableName, partVal, files, batches)
+		if err != nil {
+			if errors.Is(err, errRowGroupBudget) {
+				logger.Warn("native compactor: leaving partition alone",
 					"table", tableName, "partition", partVal, "error", err)
 				res.PartitionsSkippedLarge++
 				continue
 			}
-			if biggest > budget {
-				logger.Info("native compactor: row group too large to merge safely, leaving partition alone",
-					"table", tableName, "partition", partVal,
-					"row_group_bytes", biggest, "budget_bytes", budget, "file", path)
-				res.PartitionsSkippedLarge++
-				continue
-			}
-		}
-
-		pr, err := compactPartition(ctx, opts, meta, tableName, partVal, files, batches)
-		if err != nil {
 			if errors.Is(err, errPartitionChanged) {
 				logger.Info("native compactor: partition changed during merge, deferring",
 					"table", tableName, "partition", partVal, "reason", err)
@@ -350,6 +324,9 @@ func compactPartition(
 	tableName, partVal string, files []sourceFile, batches [][]int,
 ) (partitionResult, error) {
 	var pr partitionResult
+	if err := preflightPartition(ctx, opts, meta, files, batches); err != nil {
+		return pr, fmt.Errorf("preflight partition %s: %w", partVal, err)
+	}
 	var writtenOut []string
 	var expectedRows int64
 
@@ -375,7 +352,7 @@ func compactPartition(
 		outRel := newOutputRelPath(files[batch[0]].path)
 		outAbs := tableFileAbs(opts.DataPath, meta.tablePath, outRel, 1)
 
-		mr, err := mergeParquetFiles(ctx, srcAbs, outAbs, meta.columns)
+		mr, err := mergeParquetFiles(ctx, srcAbs, outAbs, meta)
 		if err != nil {
 			cleanup()
 			return pr, fmt.Errorf("merge partition %s: %w", partVal, err)

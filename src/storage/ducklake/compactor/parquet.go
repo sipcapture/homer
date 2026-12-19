@@ -129,8 +129,8 @@ type sourceEncoding struct {
 	fixedDecimal bool
 }
 
-func (enc *sourceEncoding) observe(sc *schema.Schema) {
-	for i := 0; i < sc.NumColumns(); i++ {
+func (enc *sourceEncoding) observe(sc *schema.Schema, cols []int) {
+	for _, i := range cols {
 		col := sc.Column(i)
 		switch t := col.LogicalType().(type) {
 		case schema.JSONLogicalType:
@@ -227,8 +227,8 @@ func (e *errUnsupportedSchema) Error() string {
 		e.column, e.from, e.to)
 }
 
-// verifyRoundTrip checks that writing outSchema reproduces each of src's column
-// types, matched by name. outSchema may be a superset of src (schema evolution
+// verifyRoundTrip checks that writing outSchema reproduces each retained column's
+// type, matched by name. outSchema may be a superset of src (schema evolution
 // across writer versions); columns present only in outSchema are not checked
 // against this particular source file.
 //
@@ -237,7 +237,7 @@ func (e *errUnsupportedSchema) Error() string {
 // registration. Checking up front turns that into a clean skip with a readable
 // reason instead of a merge that is thrown away on every cycle. It also needs no
 // allowlist, so a column type added later is handled without touching this code.
-func verifyRoundTrip(src *schema.Schema, outSchema *arrow.Schema, props *parquet.WriterProperties) error {
+func verifyRoundTrip(src *schema.Schema, cols []int, outSchema *arrow.Schema, props *parquet.WriterProperties) error {
 	got, err := pqarrow.ToParquet(outSchema, props, pqarrow.DefaultWriterProps())
 	if err != nil {
 		return fmt.Errorf("derive output parquet schema: %w", err)
@@ -246,7 +246,7 @@ func verifyRoundTrip(src *schema.Schema, outSchema *arrow.Schema, props *parquet
 	for i := 0; i < got.NumColumns(); i++ {
 		byName[got.Column(i).Name()] = i
 	}
-	for i := 0; i < src.NumColumns(); i++ {
+	for _, i := range cols {
 		want := src.Column(i)
 		idx, ok := byName[want.Name()]
 		if !ok {
@@ -360,24 +360,6 @@ func projectTableToSchema(tbl arrow.Table, target *arrow.Schema) (arrow.Table, e
 	return out, nil
 }
 
-// maxRowGroupBytes returns the uncompressed size of the file's largest row group,
-// which is what the merge has to hold in memory at once. Reading it costs one
-// footer read, no column data.
-func maxRowGroupBytes(path string) (int64, error) {
-	rdr, err := file.OpenParquetFile(path, false)
-	if err != nil {
-		return 0, fmt.Errorf("open %s: %w", path, err)
-	}
-	defer rdr.Close()
-	var largest int64
-	for rg := 0; rg < rdr.NumRowGroups(); rg++ {
-		if b := rdr.MetaData().RowGroup(rg).TotalByteSize(); b > largest {
-			largest = b
-		}
-	}
-	return largest, nil
-}
-
 // mergeParquetFiles concatenates the row groups of srcPaths into a single new
 // parquet file at outPath, copying one row group at a time so peak memory is
 // bounded by the largest single row group rather than the whole partition.
@@ -388,7 +370,7 @@ func maxRowGroupBytes(path string) (int64, error) {
 // Panics from the Arrow stack (schema mismatches used to panic inside
 // array.NewTable) are recovered so the caller gets an error and any partial
 // outPath is removed — an aborted merge must not leave footer-less debris.
-func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string, columns []catalogColumn) (mr mergeResult, err error) {
+func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string, meta tableMeta) (mr mergeResult, err error) {
 	if len(srcPaths) == 0 {
 		return mergeResult{}, fmt.Errorf("mergeParquetFiles: no source files")
 	}
@@ -421,6 +403,7 @@ func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string, c
 	}()
 
 	arrowSchemas := make([]*arrow.Schema, len(srcPaths))
+	inputCols := make([][]int, len(srcPaths))
 	enc := sourceEncoding{jsonNames: make(map[string]bool)}
 	codec := compress.Codecs.Snappy
 	for i, src := range srcPaths {
@@ -434,19 +417,15 @@ func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string, c
 				codec = cc.Compression()
 			}
 		}
-		enc.observe(rdr.MetaData().Schema)
-		fr, frErr := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
-		if frErr != nil {
-			return mergeResult{}, fmt.Errorf("arrow reader %s: %w", src, frErr)
-		}
-		sc, scErr := fr.Schema()
+		sc, cols, scErr := meta.inputSchema(rdr)
 		if scErr != nil {
 			return mergeResult{}, fmt.Errorf("schema %s: %w", src, scErr)
 		}
-		arrowSchemas[i] = sc
+		enc.observe(rdr.MetaData().Schema, cols)
+		arrowSchemas[i], inputCols[i] = sc, cols
 	}
 
-	unified, err := completeSchema(arrowSchemas, columns)
+	unified, err := completeSchema(arrowSchemas, meta.columns)
 	if err != nil {
 		return mergeResult{}, err
 	}
@@ -461,9 +440,9 @@ func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string, c
 		parquet.WithCreatedBy("homer-native-compactor"),
 	)
 	// Checked before anything is written, so an unsupported column costs nothing.
-	// Every source must round-trip its own columns through the unified schema.
+	// Every source must round-trip its retained columns through the unified schema.
 	for i, src := range srcPaths {
-		if err := verifyRoundTrip(readers[i].MetaData().Schema, outSchema, writerProps); err != nil {
+		if err := verifyRoundTrip(readers[i].MetaData().Schema, inputCols[i], outSchema, writerProps); err != nil {
 			return mergeResult{}, fmt.Errorf("%s: %w", src, err)
 		}
 	}
@@ -487,17 +466,19 @@ func mergeParquetFiles(ctx context.Context, srcPaths []string, outPath string, c
 		if frErr != nil {
 			return mergeResult{}, fmt.Errorf("arrow reader %s: %w", src, frErr)
 		}
-		// ReadRowGroups needs explicit leaf-column indices; a nil slice reads
-		// zero columns. Build the full column set for this file.
-		numCols := rdr.MetaData().Schema.NumColumns()
-		cols := make([]int, numCols)
-		for i := range cols {
-			cols[i] = i
-		}
+		cols := inputCols[idx]
 		for rg := 0; rg < rdr.NumRowGroups(); rg++ {
-			tbl, readErr := fr.ReadRowGroups(ctx, cols, []int{rg})
-			if readErr != nil {
-				return mergeResult{}, fmt.Errorf("read row group %d of %s: %w", rg, src, readErr)
+			var tbl arrow.Table
+			if len(cols) == 0 {
+				// Every physical field was dropped. Preserve the row count
+				// so the active fields can still be padded with typed NULLs.
+				tbl = array.NewTable(arrowSchemas[idx], nil, rdr.RowGroup(rg).NumRows())
+			} else {
+				var readErr error
+				tbl, readErr = fr.ReadRowGroups(ctx, cols, []int{rg})
+				if readErr != nil {
+					return mergeResult{}, fmt.Errorf("read row group %d of %s: %w", rg, src, readErr)
+				}
 			}
 			rows := tbl.NumRows()
 			chunk := rows
