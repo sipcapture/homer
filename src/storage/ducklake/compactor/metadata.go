@@ -271,3 +271,71 @@ func hasInlinedData(ctx context.Context, db *sql.DB, lakeName string) (bool, err
 	}
 	return n > 0, nil
 }
+
+// catalogBlocker is checked both at planning time and just before a swap.
+// Inlined rows and untraceable deletes cannot be scoped to a partition.
+func catalogBlocker(ctx context.Context, db *sql.DB, lakeName string, tableID int64) (string, error) {
+	orphanDeletes, err := unattributedDeleteFiles(ctx, db, lakeName, tableID)
+	if err != nil {
+		return "", err
+	}
+	if orphanDeletes > 0 {
+		return fmt.Sprintf("%d row-level delete files have no verifiable data file", orphanDeletes), nil
+	}
+	inlined, err := hasInlinedData(ctx, db, lakeName)
+	if err != nil {
+		return "", err
+	}
+	if inlined {
+		return "lake still holds inlined rows; flush them first", nil
+	}
+	return "", nil
+}
+
+// DuckLake files are immutable. Recheck the exact set of active file IDs
+// for this partition, including any new row-level deletes. Other partitions
+// may have received writes or been compacted since the plan was built.
+func checkPartitionInputs(ctx context.Context, db *sql.DB, lakeName string, req swapRequest) error {
+	md := metadataSchema(lakeName)
+	rows, err := db.QueryContext(ctx, fmt.Sprintf(
+		`SELECT df.data_file_id, df.path, df.record_count, dfx.delete_file_id
+		   FROM %[1]s.ducklake_data_file df
+		   JOIN %[1]s.ducklake_file_partition_value pv
+		     ON pv.data_file_id = df.data_file_id AND pv.table_id = df.table_id
+		    AND pv.partition_key_index = 0
+		   LEFT JOIN %[1]s.ducklake_delete_file dfx
+		     ON dfx.data_file_id = df.data_file_id AND dfx.table_id = df.table_id
+		    AND dfx.end_snapshot IS NULL
+		  WHERE df.table_id = ? AND df.end_snapshot IS NULL AND pv.partition_value = ?`, md),
+		req.meta.tableID, req.partitionVal)
+	if err != nil {
+		return fmt.Errorf("recheck partition files: %w", err)
+	}
+	defer rows.Close()
+
+	remaining := make(map[int64]*sourceFile, len(req.inputs))
+	for i := range req.inputs {
+		f := &req.inputs[i]
+		remaining[f.dataFileID] = f
+	}
+	for rows.Next() {
+		var id, count int64
+		var path string
+		var deleted sql.NullInt64
+		if err := rows.Scan(&id, &path, &count, &deleted); err != nil {
+			return err
+		}
+		f := remaining[id]
+		if f == nil || deleted.Valid || f.path != path || f.recordCount != count {
+			return fmt.Errorf("%w: new, changed or deleted input %d", errPartitionChanged, id)
+		}
+		delete(remaining, id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(remaining) != 0 {
+		return fmt.Errorf("%w: %d inputs retired", errPartitionChanged, len(remaining))
+	}
+	return nil
+}
