@@ -88,7 +88,7 @@ func TestMergeRealHomerParquet(t *testing.T) {
 	}
 
 	out := filepath.Join(t.TempDir(), "merged.parquet")
-	mr, err := mergeParquetFiles(context.Background(), srcs, out, nil)
+	mr, err := mergeParquetFiles(context.Background(), srcs, out, tableMeta{})
 	if err != nil {
 		t.Fatalf("merge real parquet: %v", err)
 	}
@@ -116,7 +116,7 @@ func TestMergeParquetFiles(t *testing.T) {
 	writeTestParquet(t, a, []int64{0, 1, 2}, []string{"x", "y", "z"})
 	writeTestParquet(t, b, []int64{3, 4}, []string{"p", "q"})
 
-	mr, err := mergeParquetFiles(context.Background(), []string{a, b}, out, nil)
+	mr, err := mergeParquetFiles(context.Background(), []string{a, b}, out, tableMeta{})
 	if err != nil {
 		t.Fatalf("mergeParquetFiles: %v", err)
 	}
@@ -239,7 +239,7 @@ func TestMergeParquetFilesSchemaEvolution(t *testing.T) {
 		{newPath, oldPath},
 	} {
 		out = filepath.Join(dir, "out-"+filepath.Base(srcs[0])+".parquet")
-		mr, err := mergeParquetFiles(context.Background(), srcs, out, callLikeColumns(19))
+		mr, err := mergeParquetFiles(context.Background(), srcs, out, tableMeta{columns: callLikeColumns(19)})
 		if err != nil {
 			t.Fatalf("merge %v: %v", srcs, err)
 		}
@@ -289,7 +289,7 @@ func TestMergeLegacyOnlySIPBatch(t *testing.T) {
 			if tc.id != 0 {
 				columns = callLikeColumns(tc.id)
 			}
-			if _, err := mergeParquetFiles(context.Background(), []string{src}, out, columns); err != nil {
+			if _, err := mergeParquetFiles(context.Background(), []string{src}, out, tableMeta{columns: columns}); err != nil {
 				t.Fatal(err)
 			}
 			r, err := file.OpenParquetFile(out, false)
@@ -334,7 +334,7 @@ func TestMergeParquetFilesCleansPartialOutputOnError(t *testing.T) {
 	missing := filepath.Join(dir, "missing.parquet")
 	out := filepath.Join(dir, "out.parquet")
 
-	_, err := mergeParquetFiles(context.Background(), []string{a, missing}, out, nil)
+	_, err := mergeParquetFiles(context.Background(), []string{a, missing}, out, tableMeta{})
 	if err == nil {
 		t.Fatal("expected error for missing source")
 	}
@@ -415,7 +415,7 @@ func TestMergeRejectsUnknownPaddingBeforeWrite(t *testing.T) {
 			{id: 1, name: "id"}, {id: 2, name: "val"},
 			{id: 3, name: "missing", typeName: typ, canPad: true},
 		}
-		_, err := mergeParquetFiles(t.Context(), []string{src}, out, columns)
+		_, err := mergeParquetFiles(t.Context(), []string{src}, out, tableMeta{columns: columns})
 		if err == nil || !strings.Contains(err.Error(), typ) {
 			t.Fatalf("expected rejection of %q, got %v", typ, err)
 		}
@@ -460,5 +460,30 @@ func TestPaddingTypeDecimal(t *testing.T) {
 					tc.name, dt.Precision, dt.Scale, tc.precision, tc.scale)
 			}
 		})
+	}
+}
+
+func TestRefuseReusedNameWithoutFieldID(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "external.parquet")
+	writeTestParquet(t, path, []int64{1}, []string{"old"})
+	meta := tableMeta{
+		columns: []catalogColumn{{id: 1, name: "id"}, {id: 3, name: "val", canPad: true}},
+		retired: map[string][]int32{"val": {2}},
+	}
+	r, err := file.OpenParquetFile(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, _, err := meta.inputSchema(r); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected refusal of ambiguous column, got %v", err)
+	}
+}
+
+func TestRefuseEmptyPhysicalSchema(t *testing.T) {
+	columns := []catalogColumn{{id: 1, name: "d", typeName: "date", partition: true}}
+	if _, err := completeSchema([]*arrow.Schema{arrow.NewSchema(nil, nil)}, columns); err == nil {
+		t.Fatal("cannot represent a row count without any output fields")
 	}
 }

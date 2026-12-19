@@ -424,10 +424,21 @@ previous binary. The native compactor reads active top-level columns from
 whole batch predates the addition, the catalog supplies the type and field
 ID. Changing the current default later does not change older rows.
 
+Before writing the first output, the compactor checks the input schemas
+of every batch in the partition. Later batches share the footer scan with
+the row-group size check. An unsafe initial default in the last batch
+therefore stops the partition before any row groups are copied.
+
 Registration remains strict. If a missing column requires a non-NULL value,
 has an ambiguous field ID, or needs a type the compactor cannot synthesize
 (such as a nested type), the partition swap is aborted and the original
 files remain active.
+
+After a `DROP COLUMN`, the native compactor excludes a field only when
+its name and Parquet field ID match a retired top-level column in DuckLake
+and the ID is no longer active. Reusing the name creates a separate column
+with its own ID. Old values cannot supply that column. If a reused name has
+no field ID, the merge stops and leaves the input files intact.
 
 If you are on a build that still panics with `arrow/array: table schema
 mismatch` on native merge after such an upgrade, either turn compaction off

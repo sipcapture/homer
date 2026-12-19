@@ -47,6 +47,7 @@ type tableMeta struct {
 	tablePath string
 	partition partitionKey
 	columns   []catalogColumn
+	retired   map[string][]int32 // historical top-level names and IDs no longer active
 }
 
 // catalogColumn describes an active top-level field. The initial default
@@ -103,19 +104,32 @@ func readTableMeta(ctx context.Context, db *sql.DB, lakeName, tableName string) 
 	// otherwise hide an unsafe NULL projection for an older file.
 	rows, err := db.QueryContext(ctx, fmt.Sprintf(
 		`SELECT column_id, column_name, lower(column_type),
-		        COALESCE(nulls_allowed, false) AND initial_default IS NULL
+		        COALESCE(nulls_allowed, false) AND initial_default IS NULL,
+		        end_snapshot IS NULL AS active
 		   FROM %s.ducklake_column
-		  WHERE table_id = ? AND end_snapshot IS NULL AND parent_column IS NULL
-		  ORDER BY column_order, column_id`, md), m.tableID)
+		  WHERE table_id = ? AND parent_column IS NULL
+		  ORDER BY active DESC, column_order, column_id`, md), m.tableID)
 	if err != nil {
 		return m, false, fmt.Errorf("read columns for %q: %w", tableName, err)
 	}
 	defer rows.Close()
+	// Active versions come first. A superseded version of a live ID
+	// (rename, changed default, etc.) is not evidence of a drop.
+	live := make(map[int32]bool)
+	m.retired = make(map[string][]int32)
 	for rows.Next() {
 		var c catalogColumn
-		if err := rows.Scan(&c.id, &c.name, &c.typeName, &c.canPad); err != nil {
+		var active bool
+		if err := rows.Scan(&c.id, &c.name, &c.typeName, &c.canPad, &active); err != nil {
 			return m, false, fmt.Errorf("read column for %q: %w", tableName, err)
 		}
+		if !active {
+			if !live[c.id] {
+				m.retired[c.name] = append(m.retired[c.name], c.id)
+			}
+			continue
+		}
+		live[c.id] = true
 		c.partition = c.name == pk.columnName
 		m.columns = append(m.columns, c)
 	}
