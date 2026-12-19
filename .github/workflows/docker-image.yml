@@ -38,7 +38,11 @@ jobs:
       VERSION: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.ref_name || github.ref_name }}
 
     steps:
+      # The build context is the checkout, .git included: keep the job
+      # token out of .git/config so the builder stage never copies it.
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       - uses: docker/setup-buildx-action@v3
 

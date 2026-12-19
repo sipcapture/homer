@@ -35,6 +35,7 @@ jobs:
     - uses: actions/checkout@v5
       with:
         submodules: true
+        persist-credentials: false
         # A manual rebuild uses the workflow file from the selected branch and
         # the source from the named tag, so a runner fix does not change the
         # released commit.

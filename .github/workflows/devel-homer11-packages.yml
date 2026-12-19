@@ -36,6 +36,7 @@ jobs:
           # push: branch ref (same as the push); manual: requested ref (default devel-homer11)
           ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.git_ref || github.ref }}
           submodules: true
+          persist-credentials: false
 
       - name: Install build requirements
         run: |

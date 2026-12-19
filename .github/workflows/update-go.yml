@@ -14,6 +14,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
+        # create-pull-request sets up its own credential from its token input.
+        with:
+          persist-credentials: false
 
       - name: Get latest stable Go version
         id: latest
