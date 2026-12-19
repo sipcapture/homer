@@ -638,11 +638,17 @@ Requirements and behavior:
   `data_extra` is `JSON`, so the merged file was rejected with `Expected type
   "JSON" but found type "BLOB"`. Such columns are re-declared with the
   `arrow.json` extension type on write, which restores the annotation.
-- If a flush commits into a partition while it is being merged, the swap's row
-  count no longer matches and the partition is **deferred** to the next cycle
-  rather than retired, so no row can be dropped. Because a partition is only busy
-  while ingest targets it, and Homer partitions by `date`, this only delays the
-  current day; older partitions compact on the first attempt.
+- Under the writer lock the swap rechecks the table ID, partition key,
+  column identities and types, plus the partition's active file IDs, paths,
+  record counts and row-level deletes. An update or retention followed
+  by late arrivals can leave the row count unchanged. A changed partition
+  is deferred and its unregistered merge outputs are removed. A flush into
+  another date during the merge does not invalidate this partition.
+- The snapshot immediately before the final metadata check must match the
+  swap transaction's snapshot. This covers a concurrent commit during the
+  check. The transaction still verifies the live row count before and after
+  replacement. Both `ducklake_current_snapshot` and `ducklake_add_data_files`
+  are required for native swaps.
 
 Memory profile: bounded by one row group regardless of partition size.
 `TestScaleMergeMemoryIsBounded` shows the independence — growing the partition 8x

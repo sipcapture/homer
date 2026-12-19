@@ -5,12 +5,15 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
 
-// addDataFilesProc is the DuckLake procedure used to register merged parquet.
-const addDataFilesProc = "ducklake_add_data_files"
+const (
+	addDataFilesProc    = "ducklake_add_data_files"
+	currentSnapshotFunc = "ducklake_current_snapshot"
+)
 
 // errTableNotRegisterable reports that DuckLake will not accept a merged file for
 // this table because of its column types, no matter how the file is produced.
@@ -27,23 +30,22 @@ func isColumnMappingErr(err error) bool {
 		(strings.Contains(msg, "Expected type") && strings.Contains(msg, "but found type"))
 }
 
-// SwapSupported reports whether the loaded DuckLake extension exposes the
-// procedure the native compactor needs to register merged files. When it does
-// not, the caller must stay on the DuckDB merge: there is no other way to hand
-// a pre-written parquet file to DuckLake, and writing the catalog out-of-band is
-// what corrupted snapshots before.
+// SwapSupported checks both functions before the native merge starts.
+// If either is missing the caller must stay on the DuckDB merge.
 func SwapSupported(ctx context.Context, db *sql.DB) (bool, string) {
 	if db == nil {
 		return false, "no database handle"
 	}
-	var n int64
-	err := db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM duckdb_functions() WHERE function_name = ?`, addDataFilesProc).Scan(&n)
-	if err != nil {
-		return false, fmt.Sprintf("cannot probe duckdb_functions(): %v", err)
-	}
-	if n == 0 {
-		return false, addDataFilesProc + " is not available in the loaded ducklake extension"
+	for _, name := range []string{addDataFilesProc, currentSnapshotFunc} {
+		var n int64
+		err := db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM duckdb_functions() WHERE function_name = ?`, name).Scan(&n)
+		if err != nil {
+			return false, fmt.Sprintf("cannot probe duckdb_functions(): %v", err)
+		}
+		if n == 0 {
+			return false, name + " is not available in the loaded ducklake extension"
+		}
 	}
 	return true, ""
 }
@@ -84,8 +86,9 @@ func withRetryOnLocked(fn func() error) error {
 // the partition and register the merged outputs in its place.
 type swapRequest struct {
 	tableName    string
-	partition    partitionKey
+	meta         tableMeta
 	partitionVal string
+	inputs       []sourceFile
 	// expectedRows is the number of rows the merged files contain, which must
 	// equal the partition's live row count both before and after the swap.
 	expectedRows int64
@@ -108,6 +111,40 @@ type swapRequest struct {
 // partition changed after planning (a concurrent flush, or inlined rows) and the
 // transaction is rolled back, leaving the catalog exactly as it was.
 func swapPartition(ctx context.Context, db *sql.DB, lakeName string, req swapRequest) error {
+	// Fence only the short metadata recheck, not the entire merge. A
+	// concurrent commit outside Homer's writer lock in this window must
+	// not let us apply a checked plan to a newer transaction snapshot.
+	snapshotSQL := "SELECT * FROM " + currentSnapshotFunc + "(" + quoteLiteral(lakeName) + ")"
+	var checkedSnapshot int64
+	if err := db.QueryRowContext(ctx, snapshotSQL).Scan(&checkedSnapshot); err != nil {
+		return fmt.Errorf("read pre-swap snapshot: %w", err)
+	}
+
+	// A DROP followed by an ADD of the same name can leave both the
+	// types and the row count unchanged. Registration maps by name, so
+	// recheck under the writer lock immediately before starting the swap.
+	// Reading SQLite metadata inside the DuckLake write transaction would
+	// lock the same catalog through two connections.
+	current, ok, err := readTableMeta(ctx, db, lakeName, req.tableName)
+	if err != nil {
+		return fmt.Errorf("recheck table schema: %w", err)
+	}
+	if !ok || current.tableID != req.meta.tableID || current.partition != req.meta.partition ||
+		!slices.Equal(current.columns, req.meta.columns) {
+		return fmt.Errorf("%w: schema of %q changed", errPartitionChanged, req.tableName)
+	}
+
+	reason, err := catalogBlocker(ctx, db, lakeName, current.tableID)
+	if err != nil {
+		return err
+	}
+	if reason != "" {
+		return fmt.Errorf("%w: %s", errPartitionChanged, reason)
+	}
+	if err := checkPartitionInputs(ctx, db, lakeName, req); err != nil {
+		return err
+	}
+
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire connection: %w", err)
@@ -131,11 +168,19 @@ func swapPartition(ctx context.Context, db *sql.DB, lakeName string, req swapReq
 		}
 	}()
 
+	var txSnapshot int64
+	if err := tx.QueryRowContext(ctx, snapshotSQL).Scan(&txSnapshot); err != nil {
+		return fmt.Errorf("read swap snapshot: %w", err)
+	}
+	if txSnapshot != checkedSnapshot {
+		return fmt.Errorf("%w: snapshot changed during input check", errPartitionChanged)
+	}
+
 	ref := tableRef(lakeName, req.tableName)
 	predicate := fmt.Sprintf("%s = CAST(%s AS %s)",
-		quoteIdent(req.partition.columnName),
+		quoteIdent(req.meta.partition.columnName),
 		quoteLiteral(req.partitionVal),
-		req.partition.columnType)
+		req.meta.partition.columnType)
 
 	countRows := func(stage string) (int64, error) {
 		var n int64

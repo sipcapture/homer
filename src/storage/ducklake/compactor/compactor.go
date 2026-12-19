@@ -67,13 +67,13 @@ type Options struct {
 	// MinAge leaves a partition alone until nothing has been written to it for
 	// this long. Ingest writes to one partition at a time (Homer partitions by
 	// date), and merging that partition races the writer's flush: the swap then
-	// finds a changed row count and throws the merged file away. Waiting until the
+	// detects the changed inputs and throws the merged file away. Waiting until the
 	// partition is quiet avoids paying for a merge that cannot commit. Zero
 	// disables the check.
 	MinAge time.Duration
 	// Lock/Unlock serialize catalog access with the DuckLake writer (flush).
-	// They are held only for the short swap transaction — never during the slow
-	// parquet merge — so ingestion is not blocked for minutes. Both may be nil
+	// They cover planning and the final input check and swap. The slow
+	// parquet merge runs outside the lock. Both may be nil
 	// (e.g. in tests) for no locking.
 	Lock   func()
 	Unlock func()
@@ -177,11 +177,9 @@ const defaultTargetFileSizeBytes int64 = 512 << 20 // 512MB
 // lock, then swaps it in with a single short DuckDB transaction (see
 // swapPartition) that lets DuckLake allocate the snapshot.
 //
-// Committing per partition keeps progress durable incrementally, holds the
-// catalog lock only for the swap, and never leaves more than one partition's
-// old+new files on disk at once. Superseded files are removed by the caller's
-// regular ducklake_expire_snapshots / ducklake_cleanup_old_files maintenance,
-// which respects the configured time-travel window.
+// Committing each partition separately preserves progress across cycles.
+// The caller's regular ducklake_expire_snapshots / ducklake_cleanup_old_files
+// maintenance removes superseded files after the time-travel window.
 func CompactTable(ctx context.Context, opts Options, tableName string) (Result, error) {
 	if opts.DB == nil {
 		return Result{}, fmt.Errorf("compactor: no database handle")
@@ -224,27 +222,9 @@ func CompactTable(ctx context.Context, opts Options, tableName string) (Result, 
 			return nil
 		}
 
-		// A partition is retired with one DELETE, which cannot preserve row-level
-		// deletes, and inlined rows are invisible to the parquet merge but would
-		// be swept away by that DELETE. Delete files that name a live data file
-		// are handled per partition below; only ones that cannot be placed force
-		// the whole table to be skipped.
-		orphanDeletes, err := unattributedDeleteFiles(ctx, opts.DB, opts.LakeName, meta.tableID)
-		if err != nil {
+		skip, err = catalogBlocker(ctx, opts.DB, opts.LakeName, meta.tableID)
+		if err != nil || skip != "" {
 			return err
-		}
-		if orphanDeletes > 0 {
-			skip = fmt.Sprintf("%d row-level delete files cannot be traced to an active data file",
-				orphanDeletes)
-			return nil
-		}
-		inlined, err := hasInlinedData(ctx, opts.DB, opts.LakeName)
-		if err != nil {
-			return err
-		}
-		if inlined {
-			skip = "lake still holds inlined rows; flush them first"
-			return nil
 		}
 
 		partitions, err = activeFilesByPartition(ctx, opts.DB, opts.LakeName, meta.tableID)
@@ -406,8 +386,9 @@ func compactPartition(
 		defer opts.unlock()
 		return swapPartition(ctx, opts.DB, opts.LakeName, swapRequest{
 			tableName:    tableName,
-			partition:    meta.partition,
+			meta:         meta,
 			partitionVal: partVal,
+			inputs:       files,
 			expectedRows: expectedRows,
 			mergedAbs:    writtenOut,
 		})
