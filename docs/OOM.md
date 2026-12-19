@@ -635,9 +635,14 @@ Requirements and behavior:
   there is no id the writer's cache could miss and no `DETACH` to fail.
 - **Local storage** — for remote (`s3://`) `data_path` the writer **automatically
   falls back to the `duckdb` engine**, so compaction always runs.
-- **Partitioned, append-only tables only** — tables with active row-level delete
-  files and lakes with un-flushed inlined rows are skipped. Tables not
-  partitioned by a single identity column are handed to
+- **Partitioned tables** — row-level deletes on live files block the affected
+  partitions. When retention finishes retiring a partially deleted file,
+  DuckLake can keep its delete marker until snapshot cleanup. The marker
+  no longer blocks compaction if the same table and file IDs identify a file
+  that was live at marker creation and retired by the latest snapshot.
+  The compactor leaves that history intact. Untraceable deletes still block
+  the entire table. Flush inlined rows before native compaction.
+  Tables without a single identity partition key are handed to
   `ducklake_merge_adjacent_files`. HEP, OTLP and Line Protocol tables are
   partitioned by `date`, so they qualify.
 - Holds the `CatalogLock` for the fast metadata reads that plan a cycle and for
