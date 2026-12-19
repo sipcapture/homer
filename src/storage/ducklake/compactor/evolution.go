@@ -52,6 +52,9 @@ func completeSchema(inputs []*arrow.Schema, columns []catalogColumn) (*arrow.Sch
 		md["PARQUET:field_id"] = strconv.Itoa(int(c.id))
 		fields[idx].Metadata = arrow.MetadataFrom(md)
 	}
+	if len(fields) == 0 {
+		return nil, fmt.Errorf("no physical fields left after schema projection")
+	}
 	md := union.Metadata()
 	return arrow.NewSchema(fields, &md), nil
 }
