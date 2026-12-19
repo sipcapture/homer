@@ -13,7 +13,7 @@ jobs:
       pull-requests: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5.1.0
         # create-pull-request sets up its own credential from its token input.
         with:
           persist-credentials: false
@@ -51,7 +51,7 @@ jobs:
 
       - name: Set up Go
         if: steps.check.outputs.needed == 'true'
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v6.5.0
         with:
           go-version: ${{ steps.latest.outputs.version }}
 
@@ -80,7 +80,7 @@ jobs:
 
       - name: Open pull request
         if: steps.check.outputs.needed == 'true'
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@v7.0.11
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           commit-message: "chore: update Go from ${{ steps.current.outputs.version }} to ${{ steps.latest.outputs.version }}"

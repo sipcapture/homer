@@ -17,7 +17,7 @@ jobs:
   compile:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5.1.0
         with:
           submodules: true
           persist-credentials: false
@@ -27,7 +27,7 @@ jobs:
           sudo apt update && sudo apt install -y openssl ca-certificates libluajit-5.1-dev
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v6.5.0
         with:
           # Empty go-version falls back to go-version-file, so PR checks always
           # match the toolchain required by src/go.mod (manual dispatch can override).
@@ -36,7 +36,7 @@ jobs:
           cache-dependency-path: src/go.sum
 
       - name: Set up Node.js
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@v5.0.0
         with:
           node-version: 22
 
@@ -97,7 +97,7 @@ jobs:
       HOMER_TEST_S3_ACCESS_KEY: homer_test
       HOMER_TEST_S3_SECRET_KEY: homer_test_secret
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5.1.0
         with:
           submodules: true
           persist-credentials: false
@@ -117,7 +117,7 @@ jobs:
           exit 1
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v6.5.0
         with:
           go-version: ${{ github.event_name == 'workflow_dispatch' && inputs.go_version || '' }}
           go-version-file: src/go.mod
