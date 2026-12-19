@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	_ "github.com/duckdb/duckdb-go/v2"
@@ -354,16 +355,21 @@ func TestSwapRefusesWhenPartitionChanged(t *testing.T) {
 		t.Fatalf("readTableMeta: %v (ok=%v)", err, ok)
 	}
 
+	groups, err := activeFilesByPartition(t.Context(), f.db, f.lake, meta.tableID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Claim the merged output holds one row fewer than the partition really has.
 	err = swapPartition(context.Background(), f.db, f.lake, swapRequest{
 		tableName:    f.table,
-		partition:    meta.partition,
+		meta:         meta,
 		partitionVal: "2026-05-30",
+		inputs:       groups["2026-05-30"],
 		expectedRows: rowsBefore - 1,
 		mergedAbs:    []string{filepath.Join(f.dataPath, "main", "calls", "d=2026-05-30", "nonexistent.parquet")},
 	})
-	if err == nil {
-		t.Fatal("swap succeeded despite a row-count mismatch")
+	if err == nil || !strings.Contains(err.Error(), "20 rows but 19 were merged") {
+		t.Fatalf("expected a row-count mismatch, got %v", err)
 	}
 	t.Logf("swap correctly refused: %v", err)
 
