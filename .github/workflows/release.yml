@@ -42,9 +42,7 @@ jobs:
     - name: Get current date
       if: inputs.releaseVersion == ''
       id: date
-      uses: Kaven-Universe/github-action-current-date-time@v1
-      with:
-        format: "YYYYMMDDHHmmss"
+      run: echo "time=$(date -u +%Y%m%d%H%M%S)" >> "$GITHUB_OUTPUT"
 
     - name: Set release date
       run: |
