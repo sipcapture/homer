@@ -32,9 +32,10 @@ jobs:
         goos: [linux]
         goarch: [amd64, arm64]
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v5.1.0
       with:
         submodules: true
+        persist-credentials: false
         # A manual rebuild uses the workflow file from the selected branch and
         # the source from the named tag, so a runner fix does not change the
         # released commit.
@@ -42,9 +43,7 @@ jobs:
     - name: Get current date
       if: inputs.releaseVersion == ''
       id: date
-      uses: Kaven-Universe/github-action-current-date-time@v1
-      with:
-        format: "YYYYMMDDHHmmss"
+      run: echo "time=$(date -u +%Y%m%d%H%M%S)" >> "$GITHUB_OUTPUT"
 
     - name: Set release date
       run: |
@@ -55,13 +54,13 @@ jobs:
         sudo apt update && sudo apt install -y openssl ca-certificates libluajit-5.1-dev
 
     - name: Set up Go
-      uses: actions/setup-go@v6
+      uses: actions/setup-go@v6.5.0
       with:
         go-version-file: src/go.mod
         cache-dependency-path: src/go.sum
 
     - name: Set up Node.js
-      uses: actions/setup-node@v5
+      uses: actions/setup-node@v5.0.0
       with:
         node-version: 22
 
