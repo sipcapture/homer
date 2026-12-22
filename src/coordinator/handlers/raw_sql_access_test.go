@@ -130,16 +130,18 @@ func TestSearchExpressionsOfAUserTakeAShortFunctionList(t *testing.T) {
 	}
 	for bname, build := range builders {
 		for fname, set := range fields {
-			req := &SearchObjectV4{}
-			req.Filter.ProtoType = 1
-			req.Filter.EventType = "call"
-			set(req, "repeat('x', 1000000000)")
-			if sql, err := build(req); err == nil {
-				t.Errorf("%s %s as a user: accepted: %s", bname, fname, sql)
-			}
-			req.rawSQL = true
-			if _, err := build(req); err != nil {
-				t.Errorf("%s %s with raw SQL rights: %v", bname, fname, err)
+			for _, expr := range []string{"repeat('x', 1000000000)", "payload || payload"} {
+				req := &SearchObjectV4{}
+				req.Filter.ProtoType = 1
+				req.Filter.EventType = "call"
+				set(req, expr)
+				if sql, err := build(req); err == nil {
+					t.Errorf("%s %s as a user: %q accepted: %s", bname, fname, expr, sql)
+				}
+				req.rawSQL = true
+				if _, err := build(req); err != nil {
+					t.Errorf("%s %s with raw SQL rights: %q: %v", bname, fname, expr, err)
+				}
 			}
 		}
 
