@@ -413,11 +413,20 @@ func lex(sql string) (tokens []token, comment bool) {
 			// Operators and other punctuation: consume multi-char ops
 			start := i
 			i++
-			// Two-char operators
+			// Multi-char operators. DuckDB reads -> and ->> as one
+			// operator (JSON extraction), so they must be one token
+			// here: as separate - and > tokens they would pass the
+			// checks that refuse them by name.
 			if i < n {
 				pair := string(runes[start : i+1])
-				if pair == "::" || pair == "<=" || pair == ">=" || pair == "!=" || pair == "<>" || pair == "||" {
+				switch pair {
+				case "::", "<=", ">=", "!=", "<>", "||":
 					i++
+				case "->":
+					i++
+					if i < n && runes[i] == '>' {
+						i++
+					}
 				}
 			}
 			add(tkOp, start, i)

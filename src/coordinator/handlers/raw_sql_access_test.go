@@ -130,7 +130,13 @@ func TestSearchExpressionsOfAUserTakeAShortFunctionList(t *testing.T) {
 	}
 	for bname, build := range builders {
 		for fname, set := range fields {
-			for _, expr := range []string{"repeat('x', 1000000000)", "payload || payload"} {
+			for _, expr := range []string{
+				"repeat('x', 1000000000)",
+				"payload || payload",
+				`payload->'$[*]'`,
+				`payload->>'$..*'`,
+				`payload->substr('x$[*]', 2)`,
+			} {
 				req := &SearchObjectV4{}
 				req.Filter.ProtoType = 1
 				req.Filter.EventType = "call"

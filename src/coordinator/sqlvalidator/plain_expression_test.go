@@ -85,6 +85,39 @@ func TestValidatePlainExpression(t *testing.T) {
 	}
 }
 
+// The tokenizer must read -> and ->> as one operator the way DuckDB does:
+// as separate - and > tokens they pass the check that refuses them by name,
+// and j->'$[*]' runs as a wildcard JSON extraction.
+func TestValidatePlainExpressionRefusesJSONArrow(t *testing.T) {
+	refused := []string{
+		`j->'$[*]'`,
+		`j->>'$..*'`,
+		`j->'$.*'`,
+		`j->'$..a'`,
+		`j->>'$..a'`,
+		`j->'$.a'`,
+		`j->substr('x$.a[*]', 2)`,
+		`j->>lower('$..A')`,
+	}
+	for _, expr := range refused {
+		for _, kind := range []ExprType{ExprSelect, ExprGroupBy, ExprOrderBy} {
+			if err := ValidatePlainExpression(expr, kind); err == nil {
+				t.Errorf("%q (%s): accepted", expr, exprTypeName(kind))
+			}
+		}
+		// An account with raw SQL rights keeps the operators.
+		if err := ValidateExpression(expr, ExprSelect); err != nil {
+			t.Errorf("ValidateExpression(%q): %v", expr, err)
+		}
+	}
+	// The operator inside quotes is text, not an operator.
+	for _, expr := range []string{`'a->b'`, `"a->>b"`} {
+		if err := ValidatePlainExpression(expr, ExprSelect); err != nil {
+			t.Errorf("%q: %v", expr, err)
+		}
+	}
+}
+
 func TestValidatePlainExpressionLimits(t *testing.T) {
 	atLimit := "method" + strings.Repeat(" ", maxPlainExpressionLen-len("method"))
 	if len(atLimit) != maxPlainExpressionLen {

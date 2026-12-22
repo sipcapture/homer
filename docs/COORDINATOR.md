@@ -273,7 +273,7 @@ With `admin`, an account that is not an administrator gets `403` from:
 - `POST /api/v4/statistics/query` (`rawquery`);
 - `POST /api/v4/mcp/query` with `parser=llm` in SQL mode. With `parser=auto` the query is built by the rules and the model is not asked for SQL.
 
-In `select`, `group_by` and `order_by` of `POST /api/v4/transactions/search` such an account may call only aggregates and a short list of conversions (`count`, `sum`, `avg`, `min`, `max`, `date_trunc`, `time_bucket`, `round`, `cast`, `lower`, `json_extract_string` and similar), and may not write a subquery or a list. It also may not use the `||` operator, a list of values in brackets outside `IN`, `min`/`max` with a second argument, or wildcards in a JSON path; each of these expressions may be at most 4096 bytes and 64 comma-separated items.
+In `select`, `group_by` and `order_by` of `POST /api/v4/transactions/search` such an account may call only aggregates and a short list of conversions (`count`, `sum`, `avg`, `min`, `max`, `date_trunc`, `time_bucket`, `round`, `cast`, `lower`, `json_extract_string` and similar), and may not write a subquery or a list. It also may not use the `||` operator, the JSON operators `->` and `->>`, a list of values in brackets outside `IN`, `min`/`max` with a second argument, or wildcards in a JSON path; each of these expressions may be at most 4096 bytes and 64 comma-separated items.
 
 In the UI these accounts get no SQL tab in the search and no Smart Input and Data Chart in the widget list. Such a widget on a dashboard they already have shows a note instead of a refused request. Set `"raw_sql": "all"` to keep the behaviour of earlier versions.
 
