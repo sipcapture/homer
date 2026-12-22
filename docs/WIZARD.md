@@ -205,3 +205,28 @@ homer --config-path /etc/homer/homer.json
 ```
 
 Or edit the generated file to fine-tune advanced settings like TLS, S3 storage, storage policies, remote logging (Loki/Elasticsearch), and OAuth2 providers.
+
+### Find RTCP reports by call ID in Loki
+
+Set `remote_logging.loki.enrich_rtcp` to `true` in the generated configuration
+to include HEP metadata in RTCP JSON lines. Enable the Loki exporter and
+include HEP type 5 if you use a protocol filter. The default is `false`,
+which preserves the original line.
+
+The exporter copies the HEP correlation ID into `cid`, the endpoint addresses
+into `src_ip` and `dst_ip`, and the numeric ports and capture ID into
+`src_port`, `dst_port` and `capture_id`. These values can identify calls
+and endpoints. Check who can read the destination logs before enabling this
+option. The stream labels and the payload stored by HOMER stay unchanged.
+
+Non-empty HEP strings and non-zero numeric values take precedence over fields
+of the same name. Missing values leave any existing fields intact. Non-object
+and malformed payloads pass through unchanged. The exporter cannot infer a
+missing correlation ID from RTCP.
+
+If the capture agent sets the correlation ID to the SIP Call-ID, search the
+call's time range with the full identifier, for example
+
+```logql
+{job="homer",type="rtcp"} |= "example@host" | json | cid="example@host"
+```

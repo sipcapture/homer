@@ -175,7 +175,7 @@ func (l *Loki) run() {
 			}
 
 			// Build line content
-			line := pkt.Payload
+			line := lokiLine(pkt, l.config.EnrichRTCP)
 
 			// Add entry to batch
 			l.batchMu.Lock()
@@ -212,6 +212,45 @@ func (l *Loki) run() {
 			maxWait.Reset(time.Duration(timerSecs) * time.Second)
 		}
 	}
+}
+
+// lokiLine keeps per-call metadata out of the stream labels and leaves the
+// packet shared with storage unchanged. Only RTCP JSON objects can be enriched.
+func lokiLine(pkt *decoder.HEP, enrichRTCP bool) string {
+	if !enrichRTCP || pkt.ProtoType != 5 {
+		return pkt.Payload
+	}
+
+	// Preserve nested reports and large integer counters without float conversion.
+	var report map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(pkt.Payload), &report); err != nil || report == nil {
+		return pkt.Payload
+	}
+
+	// Prefer the HEP envelope when present. Some agents supply a CID only in the body.
+	if pkt.CID != "" {
+		report["cid"], _ = json.Marshal(pkt.CID)
+	}
+	if pkt.SrcIP != "" {
+		report["src_ip"], _ = json.Marshal(pkt.SrcIP)
+	}
+	if pkt.DstIP != "" {
+		report["dst_ip"], _ = json.Marshal(pkt.DstIP)
+	}
+	if pkt.SrcPort != 0 {
+		report["src_port"], _ = json.Marshal(pkt.SrcPort)
+	}
+	if pkt.DstPort != 0 {
+		report["dst_port"], _ = json.Marshal(pkt.DstPort)
+	}
+	if pkt.NodeID != 0 {
+		report["capture_id"], _ = json.Marshal(pkt.NodeID)
+	}
+	line, err := json.Marshal(report)
+	if err != nil {
+		return pkt.Payload
+	}
+	return string(line)
 }
 
 func (l *Loki) flushBatch() error {

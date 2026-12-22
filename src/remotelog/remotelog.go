@@ -28,7 +28,8 @@ type LokiConfig struct {
 	Timer        int    `json:"timer" mapstructure:"timer" default:"4"`                       // Seconds before force flush
 	Buffer       int    `json:"buffer" mapstructure:"buffer" default:"100000"`                // Channel buffer size
 	HEPFilter    []int  `json:"hep_filter" mapstructure:"hep_filter"`                         // Which HEP types to log (empty = all)
-	IPPortLabels bool `json:"ip_port_labels" mapstructure:"ip_port_labels" default:"false"` // Include IP/Port as labels
+	IPPortLabels bool   `json:"ip_port_labels" mapstructure:"ip_port_labels" default:"false"` // Include IP/Port as labels
+	EnrichRTCP   bool   `json:"enrich_rtcp" mapstructure:"enrich_rtcp" default:"false"`       // Add HEP metadata to RTCP JSON lines
 }
 
 // ElasticsearchConfig configures the Elasticsearch client
