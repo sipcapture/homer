@@ -146,7 +146,7 @@ func TestTryBuildVolumeUnionSQL_skipsStorageColsWhenPresent(t *testing.T) {
 	if strings.Contains(out, "'hot' AS storage_volume") {
 		t.Fatalf("expected no duplicate storage_* columns in branches: %s", out)
 	}
-	if !strings.Contains(out, "UNION ALL SELECT * FROM homer_lake_cold.main.hep_proto_1_call) AS hep_proto_1_call") {
+	if !strings.Contains(out, "UNION ALL BY NAME SELECT * FROM homer_lake_cold.main.hep_proto_1_call) AS hep_proto_1_call") {
 		t.Fatalf("expected plain branches with alias: %s", out)
 	}
 }
@@ -556,6 +556,64 @@ func TestTryBuildVolumeUnionSQL_executesOnDuckDB(t *testing.T) {
 			t.Fatalf("expected 0 rows, got %d", got)
 		}
 	})
+}
+
+// TestTryBuildVolumeUnionSQL_schemaDriftHotColdColumns is the read side of
+// sipcapture/homer#1188: after an upgrade the hot table has one more column
+// (isup_body) than a cold table created by an older version. A positional
+// UNION ALL fails with "Set operations can only apply to expressions with the
+// same number of result columns" and the cold tier silently vanishes from
+// results; UNION ALL BY NAME must return rows from both volumes, with the
+// missing cold column read as NULL.
+func TestTryBuildVolumeUnionSQL_schemaDriftHotColdColumns(t *testing.T) {
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	for _, stmt := range []string{
+		"ATTACH ':memory:' AS homer_lake_hot",
+		"ATTACH ':memory:' AS homer_lake_cold",
+		"CREATE TABLE homer_lake_hot.main.hep_proto_1_call (uuid VARCHAR, date DATE, timestamp TIMESTAMP, sid VARCHAR, isup_body BLOB)",
+		"CREATE TABLE homer_lake_cold.main.hep_proto_1_call (uuid VARCHAR, date DATE, timestamp TIMESTAMP, sid VARCHAR)",
+		"INSERT INTO homer_lake_hot.main.hep_proto_1_call VALUES ('h1', DATE '2026-07-14', TIMESTAMP '2026-07-14 10:00:00', 'a', '\\x01\\x02'::BLOB)",
+		"INSERT INTO homer_lake_cold.main.hep_proto_1_call VALUES ('c1', DATE '2026-07-12', TIMESTAMP '2026-07-12 10:00:00', 'b')",
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("setup %q: %v", stmt, err)
+		}
+	}
+
+	n := multiVolumeNode()
+	n.tieredQueryDB = db
+
+	out, ok := n.tryBuildVolumeUnionSQL("SELECT * FROM homer_lake.main.hep_proto_1_call WHERE sid IS NOT NULL ORDER BY timestamp DESC")
+	if !ok {
+		t.Fatal("expected rewrite")
+	}
+	rows, err := db.Query(out)
+	if err != nil {
+		t.Fatalf("query failed on schema drift: %v\nsql: %s", err, out)
+	}
+	defer rows.Close()
+	data, cols, err := scanAllSQLRows(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 2 {
+		t.Fatalf("expected 1 hot + 1 cold row, got %d\nsql: %s", len(data), out)
+	}
+	hasIsup := false
+	for _, c := range cols {
+		if c == "isup_body" {
+			hasIsup = true
+		}
+	}
+	if !hasIsup {
+		t.Fatalf("expected isup_body in result columns, got %v", cols)
+	}
 }
 
 func TestTryBuildVolumeUnionSQL_legacyHotUsesAttachedBaseCatalog(t *testing.T) {

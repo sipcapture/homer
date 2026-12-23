@@ -83,6 +83,7 @@ The cycle logs `native file move unavailable, using duckdb INSERT` and runs
 | Source `data_path` is `s3://` | Native only opens local files. |
 | `ducklake_add_data_files` missing | This DuckLake build cannot register pre-copied files. |
 | Table is not `PARTITIONED BY` a single identity column | No safe retirement predicate. |
+| A parquet file predates an `ADD COLUMN` on the table | Registration is strict; the INSERT fills the missing column with `NULL` for those rows. |
 
 Fallback is per partition. Other dates still take the native path.
 

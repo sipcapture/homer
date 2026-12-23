@@ -35,7 +35,12 @@ func isColumnMappingErr(err error) bool {
 		return false
 	}
 	msg := err.Error()
+	// `Column "x" exists in table … but was not found in file …`: a parquet
+	// file written before an ADD COLUMN on the table. Registration stays
+	// strict (no allow_missing); the INSERT fallback fills the column with
+	// NULL for those rows (sipcapture/homer#1188).
 	return strings.Contains(msg, "Failed to map column") ||
+		strings.Contains(msg, "but was not found in file") ||
 		(strings.Contains(msg, "Expected type") && strings.Contains(msg, "but found type"))
 }
 

@@ -509,7 +509,10 @@ func (ts *TieringService) expireOldPartitions(vol *ducklake.Volume) (int64, erro
 	return totalExpired, nil
 }
 
-// ensureTableExists ensures the destination table exists with the same schema and partitioning as source
+// ensureTableExists ensures the destination table exists with the same schema and partitioning as source.
+// It only creates missing tables: columns added to the source after the
+// destination table was created are added by MovePartition
+// (syncDestinationColumns) right before each copy (sipcapture/homer#1188).
 func (ts *TieringService) ensureTableExists(srcVol, dstVol *ducklake.Volume, tableName string) error {
 	db := ts.tieredStorage.GetDB()
 

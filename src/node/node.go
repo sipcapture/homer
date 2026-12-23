@@ -1871,7 +1871,12 @@ func (n *Node) tryBuildVolumeUnionSQL(sql string) (string, bool) {
 		if len(branches) == 0 {
 			return "", false
 		}
-		derived := "(" + strings.Join(branches, " UNION ALL ") + ")"
+		// BY NAME: hot and cold may disagree on columns while a schema
+		// change propagates (a column added by an upgrade reaches cold only
+		// with the next partition move). A positional UNION then fails and
+		// the whole cold tier vanishes from results (sipcapture/homer#1188);
+		// BY NAME fills the missing column with NULL instead.
+		derived := "(" + strings.Join(branches, " UNION ALL BY NAME ") + ")"
 		sql = replaceTableWithDerived(sql, ref.fqn(baseLakeName), derived, ref.name)
 	}
 	return sql, true

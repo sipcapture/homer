@@ -309,7 +309,10 @@ func (t *DuckLakeTable) buildUnionQuery(selectClause string, limit int) string {
 		parts = append(parts, part)
 	}
 
-	query := "(" + strings.Join(parts, " UNION ALL ") + ")"
+	// BY NAME: volumes may disagree on columns while a schema change
+	// propagates from hot to cold (sipcapture/homer#1188); a positional
+	// UNION would fail or silently misalign values.
+	query := "(" + strings.Join(parts, " UNION ALL BY NAME ") + ")"
 	if limit > 0 {
 		query += fmt.Sprintf(" LIMIT %d", limit)
 	}
