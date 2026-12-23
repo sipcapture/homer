@@ -210,6 +210,7 @@ func New(ingestCfg *config.IngestConfig, storageCfg *config.StorageConfig, promC
 				Buffer:       remoteLogCfg.Loki.Buffer,
 				HEPFilter:    remoteLogCfg.Loki.HEPFilter,
 				IPPortLabels: remoteLogCfg.Loki.IPPortLabels,
+				EnrichRTCP:   remoteLogCfg.Loki.EnrichRTCP,
 			}
 			loki, err := remotelog.NewLoki(lokiCfg)
 			if err != nil {

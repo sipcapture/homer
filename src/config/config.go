@@ -65,6 +65,7 @@ type LokiLogConfig struct {
 	Buffer       int    `json:"buffer" mapstructure:"buffer" default:"100000"`
 	HEPFilter    []int  `json:"hep_filter" mapstructure:"hep_filter"`
 	IPPortLabels bool   `json:"ip_port_labels" mapstructure:"ip_port_labels" default:"false"`
+	EnrichRTCP   bool   `json:"enrich_rtcp" mapstructure:"enrich_rtcp" default:"false"`
 	// LokiCustomLabels: keys allowed for Lua SetLokiLabel (empty = custom labels disabled).
 	LokiCustomLabels []string `json:"loki_custom_labels" mapstructure:"loki_custom_labels"`
 }
