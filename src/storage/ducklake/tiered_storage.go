@@ -671,6 +671,15 @@ func (tsm *TieredStorageManager) MovePartition(tableName string, date string, sr
 		}
 	}
 
+	// Bring the destination schema up to date before the copy: a column added
+	// to the hot tables by an upgrade (e.g. isup_body in 11.0.376) never
+	// reaches a cold table that already exists, and the INSERT as well as the
+	// node's hot+cold UNION then fail (sipcapture/homer#1188). Runs under the
+	// maintenance lease taken above and covers both move engines.
+	if err := tsm.syncDestinationColumns(db, tableName, srcVol, dstVol); err != nil {
+		return fmt.Errorf("failed to sync destination columns: %w", err)
+	}
+
 	if tsm.useNativeMove(srcVol, dstVol) {
 		err := tsm.movePartitionNative(tableName, date, srcVol, dstVol)
 		if err == nil {
@@ -784,9 +793,93 @@ func (tsm *TieredStorageManager) movePartitionNative(tableName, date string, src
 	return nil
 }
 
+// lakeColumn is one table column as reported by information_schema.
+type lakeColumn struct {
+	name     string
+	dataType string
+}
+
+// lakeTableColumns returns the table's columns in ordinal order. The rows are
+// fully drained before returning: the tiering DB has SetMaxOpenConns(1), so a
+// *sql.Rows still open during the next statement would deadlock.
+func lakeTableColumns(db maintenancelock.SQL, lakeName, tableName string) ([]lakeColumn, error) {
+	rows, err := db.Query(`
+		SELECT column_name, data_type
+		FROM information_schema.columns
+		WHERE table_catalog = ?
+		  AND table_schema = 'main'
+		  AND table_name = ?
+		ORDER BY ordinal_position
+	`, lakeName, tableName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var cols []lakeColumn
+	for rows.Next() {
+		var c lakeColumn
+		if err := rows.Scan(&c.name, &c.dataType); err != nil {
+			return nil, err
+		}
+		cols = append(cols, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return cols, nil
+}
+
+// syncDestinationColumns adds to the destination table every column the
+// source table has and the destination lacks, in the source's column order.
+// ensureTableExists only creates missing tables; an existing cold table keeps
+// the schema it was created with, so a later ADD COLUMN on the hot tables
+// must be repeated here before the copy (sipcapture/homer#1188). Columns that
+// exist only on the destination are left alone; types are never changed.
+func (tsm *TieredStorageManager) syncDestinationColumns(db maintenancelock.DB, tableName string, srcVol, dstVol *Volume) error {
+	srcCols, err := lakeTableColumns(db, srcVol.LakeName, tableName)
+	if err != nil {
+		return fmt.Errorf("failed to read source table columns: %w", err)
+	}
+	dstCols, err := lakeTableColumns(db, dstVol.LakeName, tableName)
+	if err != nil {
+		return fmt.Errorf("failed to read destination table columns: %w", err)
+	}
+
+	have := make(map[string]bool, len(dstCols))
+	for _, c := range dstCols {
+		have[strings.ToLower(c.name)] = true
+	}
+
+	locker := tsm.hotCatalogLocker(dstVol)
+	var added []string
+	for _, c := range srcCols {
+		if have[strings.ToLower(c.name)] {
+			continue
+		}
+		alterSQL := fmt.Sprintf("ALTER TABLE %s.main.%s ADD COLUMN IF NOT EXISTS %s %s",
+			dstVol.LakeName, tableName, quoteLakeIdent(c.name), c.dataType)
+		if _, err := execWithRetry(db, tieringMaxRetries, tieringBaseBackoff, locker, alterSQL); err != nil {
+			return fmt.Errorf("failed to add column %s to %s.main.%s: %w",
+				c.name, dstVol.LakeName, tableName, err)
+		}
+		added = append(added, c.name)
+	}
+	if len(added) > 0 {
+		logger.Info("TieredStorageManager: added missing destination columns",
+			"table", tableName,
+			"volume", dstVol.Name,
+			"columns", strings.Join(added, ","))
+	}
+	return nil
+}
+
 func (tsm *TieredStorageManager) movePartitionDuckDB(db maintenancelock.DB, srcTable, dstTable, tableName, date string, srcCount int64, hotLocker CatalogLocker) error {
+	// BY NAME: the destination may carry columns the source lacks (or list
+	// them in a different order), and positional SELECT * must never decide
+	// silently which value lands in which column (sipcapture/homer#1188).
 	insertSQL := fmt.Sprintf(
-		"INSERT INTO %s SELECT * FROM %s WHERE date = ?",
+		"INSERT INTO %s BY NAME SELECT * FROM %s WHERE date = ?",
 		dstTable, srcTable,
 	)
 	if _, err := execWithRetry(

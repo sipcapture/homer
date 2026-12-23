@@ -389,7 +389,7 @@ Data is partitioned by date (`date` column). The default **duckdb** engine rewri
 
 ```sql
 -- Step 1: Copy data to cold storage (creates new parquet files in S3)
-INSERT INTO cold_lake.main.hep_proto_1_call 
+INSERT INTO cold_lake.main.hep_proto_1_call BY NAME
 SELECT * FROM hot_lake.main.hep_proto_1_call 
 WHERE date = '2026-01-15';
 
@@ -401,6 +401,7 @@ WHERE date = '2026-01-15';
 To copy parquet files *without* rewriting them through DuckDB (no catalog lock during S3 PUT), set `move_engine: native`. Details, fallbacks, and logs: [NATIVE_TIER_MOVE.md](NATIVE_TIER_MOVE.md).
 
 **Important notes:**
+- Before each copy, columns the source table gained after the destination table was created (e.g. by an upgrade) are added to the destination with `ALTER TABLE … ADD COLUMN IF NOT EXISTS`, so both move engines keep working across schema changes ([#1188](https://github.com/sipcapture/homer/issues/1188))
 - This is a **copy + delete** operation, not a rename of files in place
 - Original parquet files in hot storage are marked for deletion (GC removes them later)
 - If copy succeeds but delete fails, data exists in both places temporarily (no data loss)
