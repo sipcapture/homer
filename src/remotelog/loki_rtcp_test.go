@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -49,6 +50,33 @@ func TestLokiRTCPLine(t *testing.T) {
 	}
 }
 
+func TestLokiRTCPLineSearch(t *testing.T) {
+	const payload = `{"report":{"note":"<audio>&video"}}`
+	for _, tc := range []struct {
+		cid     string
+		literal bool
+	}{
+		{"a<b>&c@host", true},
+		{`a"b@host`, false},
+		{`a\b@host`, false},
+	} {
+		line := lokiLine(&decoder.HEP{ProtoType: 5, CID: tc.cid, Payload: payload}, true)
+		// LogQL's |= filter sees the raw line before the JSON parser runs.
+		if strings.Contains(line, tc.cid) != tc.literal {
+			t.Errorf("unexpected literal match for %q in %s", tc.cid, line)
+		}
+		if !strings.Contains(line, "<audio>&video") || strings.ContainsAny(line, "\r\n") {
+			t.Errorf("unexpected report encoding: %q", line)
+		}
+		var parsed struct {
+			CID string `json:"cid"`
+		}
+		if err := json.Unmarshal([]byte(line), &parsed); err != nil || parsed.CID != tc.cid {
+			t.Errorf("parsed CID = %q, want %q (err = %v)", parsed.CID, tc.cid, err)
+		}
+	}
+}
+
 func TestLokiRTCPPassthrough(t *testing.T) {
 	for _, body := range []string{"", "null", "[]", "42", `"abc"`, `{"broken"`, "{} {}", "\x80\xc8\x00"} {
 		if got := lokiLine(&decoder.HEP{ProtoType: 5, Payload: body, CID: "abc"}, true); got != body {
@@ -86,7 +114,7 @@ func TestLokiRTCPPush(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	pkt := &decoder.HEP{ProtoType: 5, ProtoString: "rtcp", NodeName: "example", NodeID: 42, CID: "test@example.org", SrcIP: "192.0.2.1", DstIP: "192.0.2.2", SrcPort: 5001, DstPort: 5003, Payload: `{"ssrc":7}`, Timestamp: time.Unix(1, 2)}
+	pkt := &decoder.HEP{ProtoType: 5, ProtoString: "rtcp", NodeName: "example", NodeID: 42, CID: "a<b>&c@host", SrcIP: "192.0.2.1", DstIP: "192.0.2.2", SrcPort: 5001, DstPort: 5003, Payload: `{"ssrc":7}`, Timestamp: time.Unix(1, 2)}
 	if err := client.Send(pkt); err != nil {
 		t.Fatal(err)
 	}
@@ -104,11 +132,14 @@ func TestLokiRTCPPush(t *testing.T) {
 		if len(stream.Values) != 1 || len(stream.Values[0]) != 2 || stream.Values[0][0] != "1000000002" {
 			t.Fatalf("unexpected batch: %v", stream.Values)
 		}
+		if !strings.Contains(stream.Values[0][1], "a<b>&c@host") {
+			t.Errorf("Call-ID is not searchable after decoding the push: %s", stream.Values[0][1])
+		}
 		var fields map[string]any
 		if err := json.Unmarshal([]byte(stream.Values[0][1]), &fields); err != nil {
 			t.Fatal(err)
 		}
-		want := map[string]any{"cid": "test@example.org", "src_ip": "192.0.2.1", "dst_ip": "192.0.2.2", "src_port": 5001.0, "dst_port": 5003.0, "capture_id": 42.0, "ssrc": 7.0}
+		want := map[string]any{"cid": "a<b>&c@host", "src_ip": "192.0.2.1", "dst_ip": "192.0.2.2", "src_port": 5001.0, "dst_port": 5003.0, "capture_id": 42.0, "ssrc": 7.0}
 		if !reflect.DeepEqual(fields, want) {
 			t.Fatalf("unexpected line: %v", fields)
 		}

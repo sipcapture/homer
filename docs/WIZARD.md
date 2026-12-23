@@ -230,3 +230,14 @@ call's time range with the full identifier, for example
 ```logql
 {job="homer",type="rtcp"} |= "example@host" | json | cid="example@host"
 ```
+
+The line filter (`|=`) searches the raw JSON. Call-IDs containing `<`, `>` or
+`&` remain searchable with the query above. JSON escapes double quotes and
+backslashes, so a literal search for a full Call-ID containing either can
+miss the report. Narrow the time range to the call, omit the line filter
+and match the decoded `cid`. Backticks let you enter the value literally in
+LogQL.
+
+```logql
+{job="homer",type="rtcp"} | json | cid=`call"a\b@host`
+```

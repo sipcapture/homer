@@ -214,6 +214,17 @@ func (l *Loki) run() {
 	}
 }
 
+// marshalPlain keeps <, > and & searchable in the JSON line stored by Loki.
+func marshalPlain(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 // lokiLine keeps per-call metadata out of the stream labels and leaves the
 // packet shared with storage unchanged. Only RTCP JSON objects can be enriched.
 func lokiLine(pkt *decoder.HEP, enrichRTCP bool) string {
@@ -229,24 +240,24 @@ func lokiLine(pkt *decoder.HEP, enrichRTCP bool) string {
 
 	// Prefer the HEP envelope when present. Some agents supply a CID only in the body.
 	if pkt.CID != "" {
-		report["cid"], _ = json.Marshal(pkt.CID)
+		report["cid"], _ = marshalPlain(pkt.CID)
 	}
 	if pkt.SrcIP != "" {
-		report["src_ip"], _ = json.Marshal(pkt.SrcIP)
+		report["src_ip"], _ = marshalPlain(pkt.SrcIP)
 	}
 	if pkt.DstIP != "" {
-		report["dst_ip"], _ = json.Marshal(pkt.DstIP)
+		report["dst_ip"], _ = marshalPlain(pkt.DstIP)
 	}
 	if pkt.SrcPort != 0 {
-		report["src_port"], _ = json.Marshal(pkt.SrcPort)
+		report["src_port"], _ = marshalPlain(pkt.SrcPort)
 	}
 	if pkt.DstPort != 0 {
-		report["dst_port"], _ = json.Marshal(pkt.DstPort)
+		report["dst_port"], _ = marshalPlain(pkt.DstPort)
 	}
 	if pkt.NodeID != 0 {
-		report["capture_id"], _ = json.Marshal(pkt.NodeID)
+		report["capture_id"], _ = marshalPlain(pkt.NodeID)
 	}
-	line, err := json.Marshal(report)
+	line, err := marshalPlain(report)
 	if err != nil {
 		return pkt.Payload
 	}
