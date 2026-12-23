@@ -413,11 +413,20 @@ func lex(sql string) (tokens []token, comment bool) {
 			// Operators and other punctuation: consume multi-char ops
 			start := i
 			i++
-			// Two-char operators
+			// Multi-char operators. DuckDB reads -> and ->> as one
+			// operator (JSON extraction), so they must be one token
+			// here: as separate - and > tokens they would pass the
+			// checks that refuse them by name.
 			if i < n {
 				pair := string(runes[start : i+1])
-				if pair == "::" || pair == "<=" || pair == ">=" || pair == "!=" || pair == "<>" || pair == "||" {
+				switch pair {
+				case "::", "<=", ">=", "!=", "<>", "||":
 					i++
+				case "->":
+					i++
+					if i < n && runes[i] == '>' {
+						i++
+					}
 				}
 			}
 			add(tkOp, start, i)
@@ -1339,7 +1348,10 @@ func HasLimitToken(sql string) bool {
 // plainExpressionFunctions are the functions an account without the right to
 // send raw SQL may call in the select, group_by and order_by of a search:
 // aggregates, and the conversions a chart or a grouped list needs. None of
-// them makes a value much larger than its arguments.
+// them makes a value much larger than its arguments. rejectGrowingValues
+// keeps the other ways to build a large value out of these expressions:
+// operators such as ||, tuple and list values, min/max with a second
+// argument, and JSON paths that take more than one element.
 var plainExpressionFunctions = map[string]bool{
 	"COUNT": true, "SUM": true, "AVG": true, "MIN": true, "MAX": true,
 	"ANY_VALUE": true, "FIRST": true, "LAST": true, "MEDIAN": true,
@@ -1353,13 +1365,86 @@ var plainExpressionFunctions = map[string]bool{
 	"STRFTIME": true, "JSON_EXTRACT": true, "JSON_EXTRACT_STRING": true,
 }
 
+const (
+	maxPlainExpressionLen   = 4096 // bytes
+	maxPlainExpressionItems = 64   // comma-separated items at the top level
+)
+
+// plainListBrackets may stand before a bracket that holds several items.
+var plainListBrackets = map[string]bool{"IN": true, "OVER": true}
+
+// rejectGrowingValues refuses what makes a value larger than its arguments
+// without a function outside plainExpressionFunctions: the || operator,
+// tuple and ARRAY values, min/max with a second argument, and JSON paths
+// that are not one plain string naming a single element.
+func rejectGrowingValues(tokens []token) error {
+	type bracket struct {
+		name      string
+		listOK    bool
+		commas    int
+		lastComma int
+	}
+	stack := []bracket{{listOK: true}}
+	for i, tok := range tokens {
+		top := &stack[len(stack)-1]
+		switch tok.kind {
+		case tkLParen:
+			b := bracket{}
+			if i > 0 && tokens[i-1].kind == tkIdent && !isQuotedIdent(tokens[i-1]) {
+				b.name = tokens[i-1].upper
+				b.listOK = plainExpressionFunctions[b.name] || plainListBrackets[b.name]
+			}
+			stack = append(stack, b)
+		case tkRParen:
+			if len(stack) == 1 {
+				return fmt.Errorf("unbalanced parentheses")
+			}
+			if top.name == "JSON_EXTRACT" || top.name == "JSON_EXTRACT_STRING" {
+				path := tokens[i-1]
+				if top.commas != 1 || top.lastComma != i-2 || path.kind != tkString || path.value[0] != '\'' ||
+					strings.Contains(path.value, "*") || strings.Contains(path.value, "..") {
+					return fmt.Errorf("the path of %s must be a plain string without wildcards", strings.ToLower(top.name))
+				}
+			}
+			stack = stack[:len(stack)-1]
+		case tkComma:
+			if !top.listOK {
+				return fmt.Errorf("a list of values in brackets is not available")
+			}
+			if top.name == "MIN" || top.name == "MAX" {
+				return fmt.Errorf("%s takes one argument", strings.ToLower(top.name))
+			}
+			top.commas++
+			top.lastComma = i
+			if len(stack) == 1 && top.commas >= maxPlainExpressionItems {
+				return fmt.Errorf("more than %d items", maxPlainExpressionItems)
+			}
+		case tkIdent:
+			if tok.upper == "ARRAY" && !isQuotedIdent(tok) {
+				return fmt.Errorf("ARRAY is not available")
+			}
+		case tkOp:
+			if tok.value == "||" {
+				return fmt.Errorf("the || operator is not available")
+			}
+		}
+	}
+	return nil
+}
+
 // ValidatePlainExpression is ValidateExpression for an account that may not
 // send raw SQL. On top of it, a function call must be one of
 // plainExpressionFunctions, and the expression holds no subquery and no list
 // or struct literal. ValidateExpression accepts any function the block list
 // does not name, and that list cannot name every function that builds a large
-// value (repeat, lpad, range as a list, ...).
+// value (repeat, lpad, range as a list, ...). rejectGrowingValues then keeps
+// out the operators and expression forms that enlarge a value without a
+// function call, and the expression itself is limited to
+// maxPlainExpressionLen bytes and maxPlainExpressionItems items.
 func ValidatePlainExpression(expr string, exprType ExprType) error {
+	if len(expr) > maxPlainExpressionLen {
+		return fmt.Errorf("the %s expression is longer than %d bytes", exprTypeName(exprType), maxPlainExpressionLen)
+	}
 	if err := ValidateExpression(expr, exprType); err != nil {
 		return err
 	}
@@ -1386,6 +1471,9 @@ func ValidatePlainExpression(expr string, exprType ExprType) error {
 				return fmt.Errorf("%q is not available in %s expression", tok.value, exprTypeName(exprType))
 			}
 		}
+	}
+	if err := rejectGrowingValues(tokens); err != nil {
+		return fmt.Errorf("%v in %s expression", err, exprTypeName(exprType))
 	}
 	return nil
 }

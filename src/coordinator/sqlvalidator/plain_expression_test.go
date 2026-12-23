@@ -3,7 +3,10 @@
 
 package sqlvalidator
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestValidatePlainExpression(t *testing.T) {
 	accepted := map[string]ExprType{
@@ -21,6 +24,11 @@ func TestValidatePlainExpression(t *testing.T) {
 		"count(*) DESC, method ASC":                              ExprOrderBy,
 		"(a + b) * 2":                                            ExprSelect,
 		"method IN ('INVITE', 'BYE')":                            ExprSelect,
+		"coalesce(a, b, 'x')":                                    ExprSelect,
+		"sum(x) OVER (PARTITION BY a, b)":                        ExprSelect,
+		"'a||b'":                                                 ExprSelect,
+		`"a||b"`:                                                 ExprSelect,
+		"max(round(a, 2))":                                       ExprSelect,
 	}
 	for expr, kind := range accepted {
 		if err := ValidatePlainExpression(expr, kind); err != nil {
@@ -46,6 +54,25 @@ func TestValidatePlainExpression(t *testing.T) {
 		"(FROM range(10))",
 		"list_transform(x, y -> y)",
 		"count(*), repeat(method, 1000000)",
+		"payload||payload",
+		"payload || payload",
+		"((payload||payload)||(payload||payload))",
+		"payload AS a, a||a AS b",
+		"(a, a)",
+		"((a), a)",
+		"coalesce((a, a))",
+		"a IN ((a, a))",
+		"CASE WHEN x THEN (a, a) END",
+		"payload a, (a,a) b",
+		"CAST(j AS VARCHAR ARRAY)",
+		"j::VARCHAR ARRAY",
+		"max(payload, 1000)",
+		"min(payload, 1000)",
+		"json_extract(j, '$..*')",
+		"json_extract(j, '$[*]')",
+		`json_extract(j, e'$.\x2e*')`,
+		"json_extract(j, substr('x$', 2))",
+		"json_extract(j, p)",
 	}
 	for _, expr := range refused {
 		if err := ValidatePlainExpression(expr, ExprSelect); err == nil {
@@ -55,5 +82,59 @@ func TestValidatePlainExpression(t *testing.T) {
 	// What the full validator refuses stays refused.
 	if err := ValidatePlainExpression("read_text('/etc/passwd')", ExprSelect); err == nil {
 		t.Error("blocked function accepted")
+	}
+}
+
+// The tokenizer must read -> and ->> as one operator the way DuckDB does:
+// as separate - and > tokens they pass the check that refuses them by name,
+// and j->'$[*]' runs as a wildcard JSON extraction.
+func TestValidatePlainExpressionRefusesJSONArrow(t *testing.T) {
+	refused := []string{
+		`j->'$[*]'`,
+		`j->>'$..*'`,
+		`j->'$.*'`,
+		`j->'$..a'`,
+		`j->>'$..a'`,
+		`j->'$.a'`,
+		`j->substr('x$.a[*]', 2)`,
+		`j->>lower('$..A')`,
+	}
+	for _, expr := range refused {
+		for _, kind := range []ExprType{ExprSelect, ExprGroupBy, ExprOrderBy} {
+			if err := ValidatePlainExpression(expr, kind); err == nil {
+				t.Errorf("%q (%s): accepted", expr, exprTypeName(kind))
+			}
+		}
+		// An account with raw SQL rights keeps the operators.
+		if err := ValidateExpression(expr, ExprSelect); err != nil {
+			t.Errorf("ValidateExpression(%q): %v", expr, err)
+		}
+	}
+	// The operator inside quotes is text, not an operator.
+	for _, expr := range []string{`'a->b'`, `"a->>b"`} {
+		if err := ValidatePlainExpression(expr, ExprSelect); err != nil {
+			t.Errorf("%q: %v", expr, err)
+		}
+	}
+}
+
+func TestValidatePlainExpressionLimits(t *testing.T) {
+	atLimit := "method" + strings.Repeat(" ", maxPlainExpressionLen-len("method"))
+	if len(atLimit) != maxPlainExpressionLen {
+		t.Fatalf("expression is %d bytes, want %d", len(atLimit), maxPlainExpressionLen)
+	}
+	if err := ValidatePlainExpression(atLimit, ExprSelect); err != nil {
+		t.Errorf("%d bytes: %v", maxPlainExpressionLen, err)
+	}
+	if err := ValidatePlainExpression(atLimit+" ", ExprSelect); err == nil {
+		t.Errorf("%d bytes: accepted", maxPlainExpressionLen+1)
+	}
+
+	items := strings.Repeat("method, ", maxPlainExpressionItems-1) + "method"
+	if err := ValidatePlainExpression(items, ExprSelect); err != nil {
+		t.Errorf("%d items: %v", maxPlainExpressionItems, err)
+	}
+	if err := ValidatePlainExpression("method, "+items, ExprSelect); err == nil {
+		t.Errorf("%d items: accepted", maxPlainExpressionItems+1)
 	}
 }
