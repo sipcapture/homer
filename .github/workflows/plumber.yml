@@ -1,0 +1,42 @@
+name: Plumber
+
+# Checks the workflows in this repository for supply chain and token risks
+# (mutable action refs, token scopes, checkouts that keep the token, unverified
+# downloads) on every pull request and on pushes to homer11.
+# https://github.com/getplumber/plumber
+
+on:
+  pull_request:
+    branches: [ "homer11" ]
+  push:
+    branches: [ "homer11" ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plumber-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plumber:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Reads the workflow states and the latest runs to tell which scopes
+      # the job token really has.
+      actions: read
+      # Uploads the SARIF report to Code Scanning.
+      security-events: write
+    steps:
+      - uses: actions/checkout@v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Run Plumber
+        uses: getplumber/plumber@v0.7.40
+        with:
+          # Fails below 85 points out of 100, so one small finding does not block a PR.
+          min-points: 85
+          # Pull requests from forks get a read-only token that cannot upload SARIF.
+          upload-sarif: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}

@@ -1,0 +1,10 @@
+# Plumber overlay: everything not listed here keeps the built-in default.
+extends: plumber:default
+
+github:
+  controls:
+    # Release tags are not covered by a tag ruleset yet (Restrict creations,
+    # updates and deletions on all tags). Delete these lines once one exists.
+    # https://getplumber.io/docs/cli/issues/ISSUE-510
+    tagMustBeProtected:
+      enabled: false
