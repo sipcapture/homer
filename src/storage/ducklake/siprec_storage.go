@@ -58,9 +58,13 @@ func (m *Manager) WriteSiprecRow(row SiprecRow) error {
 	if len(isupBody) > 0 {
 		isupCell = isupBody
 	}
+	// Rows go through the DuckDB Appender, which does not cast: the DATE
+	// column rejects a string ("cannot cast string to time.Time") and a JSON
+	// column re-encodes a plain string into a double-encoded JSON scalar, so
+	// the date must be a time.Time and data_extra a json.RawMessage.
 	values := []interface{}{
 		uuid.New().String(),
-		ts.Format("2006-01-02"),
+		fastDuckDate(ts),
 		ts,
 		row.SessionID,
 		row.Caller,
@@ -76,7 +80,7 @@ func (m *Manager) WriteSiprecRow(row SiprecRow) error {
 		row.NodeID,
 		row.CID,
 		payload,
-		extraJSON,
+		json.RawMessage(extraJSON),
 		isupCell,
 	}
 	key := TableKey{ProtoType: ProtoTypeSIP, SubType: SIPTypeSiprec}
