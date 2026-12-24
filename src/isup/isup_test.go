@@ -266,3 +266,32 @@ func sipInvite(body []byte, contentType string) string {
 		"\r\n" +
 		string(body)
 }
+
+// A message with two application/isup parts where only one holds NUL or
+// non-UTF-8 octets. The text-safe part stays in the stored payload, so the
+// restore must put each blob back into the part it came from.
+func TestDetachRoundTripMultipartMixedISUPParts(t *testing.T) {
+	for name, order := range map[string][2][]byte{
+		"safe first":   {[]byte("ABC"), sampleIAM()},
+		"unsafe first": {sampleIAM(), []byte("ABC")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var body strings.Builder
+			for _, part := range order {
+				body.WriteString("--sipb\r\n")
+				body.WriteString("Content-Type: application/isup;version=itu-t92+\r\n\r\n")
+				body.Write(part)
+				body.WriteString("\r\n")
+			}
+			body.WriteString("--sipb--")
+			original := sipInvite([]byte(body.String()), `multipart/mixed;boundary=sipb`)
+			stored, blob := DetachISUPBody(original)
+			if strings.IndexByte(stored, 0) >= 0 || !utf8.ValidString(stored) {
+				t.Fatal("stored payload is not valid UTF-8")
+			}
+			if got := AttachISUPBody(stored, blob); got != original {
+				t.Fatalf("restore mismatch\noriginal %q\nrestored %q", original, got)
+			}
+		})
+	}
+}

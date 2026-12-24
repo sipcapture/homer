@@ -182,23 +182,39 @@ func setSIPBody(headers, nl, body string) string {
 }
 
 func detachMultipartISUP(body, boundary, nl string) (string, [][]byte) {
+	newBody, parts, total := detachMultipartISUPParts(body, boundary, nl, false)
+	if len(parts) > 0 && len(parts) < total {
+		// AttachISUPBody gives every application/isup part a blob, so a
+		// text-safe part left in the payload would be overwritten. Detach
+		// all of them.
+		newBody, parts, _ = detachMultipartISUPParts(body, boundary, nl, true)
+	}
+	return newBody, parts
+}
+
+func detachMultipartISUPParts(body, boundary, nl string, all bool) (string, [][]byte, int) {
 	var parts [][]byte
+	total := 0
 	newBody, changed := mapMultipart(body, boundary, nl, func(part, pnl string) (string, bool) {
 		headers, hnl, pbody, ok := splitSIP(part)
 		if !ok {
 			return part, false
 		}
 		ct, _ := headerValue(headers, hnl, "Content-Type")
-		if _, isup := isISUPType(ct); !isup || !unsafeUTF8(pbody) {
+		if _, isup := isISUPType(ct); !isup {
+			return part, false
+		}
+		total++
+		if !all && !unsafeUTF8(pbody) {
 			return part, false
 		}
 		parts = append(parts, []byte(pbody))
 		return setSIPBody(headers, hnl, ""), true
 	})
 	if !changed {
-		return body, nil
+		return body, nil, total
 	}
-	return newBody, parts
+	return newBody, parts, total
 }
 
 func attachMultipartISUP(body, boundary, nl string, blob []byte) string {
