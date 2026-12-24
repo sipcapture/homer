@@ -45,13 +45,15 @@ func (m *Manager) WriteSiprecRow(row SiprecRow) error {
 	if ts.IsZero() {
 		ts = time.Now().UTC()
 	}
-	extraJSON := "{}"
+	// The appender json.Marshal()s values for JSON columns, so a plain string
+	// would be stored as a JSON string instead of an object.
+	extraJSON := emptyJSONObject
 	if len(row.DataExtra) > 0 {
 		b, err := json.Marshal(row.DataExtra)
 		if err != nil {
 			return fmt.Errorf("siprec storage: marshal data_extra: %w", err)
 		}
-		extraJSON = string(b)
+		extraJSON = b
 	}
 	payload, isupBody := isup.DetachISUPBody(row.Payload)
 	var isupCell interface{}
@@ -60,7 +62,7 @@ func (m *Manager) WriteSiprecRow(row SiprecRow) error {
 	}
 	values := []interface{}{
 		uuid.New().String(),
-		ts.Format("2006-01-02"),
+		fastDuckDate(ts), // the appender rejects strings for DATE columns
 		ts,
 		row.SessionID,
 		row.Caller,
